@@ -124,6 +124,7 @@ STUB_FILES = {
     os.path.join(ETC_HAPROXY, 'cloudflare_ips.list'): '# validation stub\n198.51.100.0/24\n',
     os.path.join(ETC_HAPROXY, 'trusted_proxies.list'): '# validation stub\n192.0.2.0/24\n',
     os.path.join(ETC_HAPROXY, 'wpadmin_gate_exempt.list'): '# validation stub\nexempt.example.test\n',
+    os.path.join(ETC_HAPROXY, 'proxy_auth.map'): '# validation stub\n192.0.2.200/32 ' + '0' * 64 + '\n',
     os.path.join(ETC_HAPROXY, 'suspended_domains.list'): 'suspended.example.test\n',
     # `lf-file` on the Coraza deny rule; loaded at parse time. Present in the
     # image (COPY errors /haproxy/errors), stubbed for anything else.

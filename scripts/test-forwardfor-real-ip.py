@@ -191,6 +191,7 @@ def _gate_lines(listener, trusted_list_path):
     for line in listener.splitlines():
         s = line.strip()
         if (s.startswith('acl from_trusted_proxy ')
+                or 'pxauth' in s or s == 'http-request del-header X-WHP-Proxy-Auth'
                 or (s.startswith('http-request del-header ') and 'from_trusted_proxy' in s)
                 or re.match(r'acl has_(cf_connecting_ip|x_real_ip|x_forwarded_for) ', s)
                 or s.startswith('http-request set-var(txn.real_ip) ')):
@@ -199,6 +200,10 @@ def _gate_lines(listener, trusted_list_path):
     # One list file per test frontend, in place of the two real list files.
     text = re.sub(r'(acl from_trusted_proxy src)(?: -f \S+)+',
                   r'\1 -f ' + trusted_list_path, text)
+    # the proxy-auth map: an empty one here (no source authenticates)
+    empty_map = os.path.join(os.path.dirname(trusted_list_path), 'empty-proxy-auth.map')
+    open(empty_map, 'a').close()
+    text = text.replace('/etc/haproxy/proxy_auth.map', empty_map)
     return text
 
 
@@ -226,8 +231,8 @@ class ForwardforEndToEnd(unittest.TestCase):
         listener = render_listener()
         gate_trusted = _gate_lines(listener, trusted)
         gate_direct = _gate_lines(listener, untrusted)
-        assert gate_trusted.count('set-var(txn.real_ip)') == 4, gate_trusted
-        assert gate_trusted.count('del-header') == 3, gate_trusted
+        assert gate_trusted.count('set-var(txn.real_ip)') == 5, gate_trusted
+        assert gate_trusted.count('del-header') == 7, gate_trusted  # 3 gated headers (X-Real-IP 4x) + X-WHP-Proxy-Auth
 
         cls.port_trusted = _free_port()
         cls.port_direct = _free_port()

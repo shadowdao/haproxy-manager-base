@@ -161,6 +161,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-wpadmin-gate-behaviour.py \
  && python3 /haproxy/scripts/test-trusted-proxy-gate.py \
  && python3 /haproxy/scripts/test-forwardfor-real-ip.py \
+ && python3 /haproxy/scripts/test-proxy-auth-gate.py \
  && python3 /haproxy/scripts/test-xmlrpc-rate-limit.py \
  && python3 /haproxy/scripts/test-default-splash.py \
  && python3 /haproxy/scripts/test-nbthread-knob.py \
