@@ -47,6 +47,15 @@ if [ ! -f /etc/haproxy/trusted_proxies.list ]; then
         : > /etc/haproxy/trusted_proxies.list
     fi
 fi
+# proxy_auth.map is OPERATOR DATA too ("<source ip/cidr> <sha256 hex of a
+# shared secret>" per line; see the proxy-auth gate in hap_listener.tpl). It
+# holds secret hashes, so it is root-only, and it starts EMPTY: no source can
+# authenticate until an operator adds a line. map_ip() on a missing file is a
+# fatal HAProxy error, so it must exist.
+if [ ! -f /etc/haproxy/proxy_auth.map ]; then
+    ( umask 077; : > /etc/haproxy/proxy_auth.map )
+fi
+chmod 0600 /etc/haproxy/proxy_auth.map
 if [ ! -f /etc/haproxy/wpadmin_gate_exempt.list ]; then
     if [ -f /haproxy/defaults/wpadmin_gate_exempt.list ]; then
         cp /haproxy/defaults/wpadmin_gate_exempt.list /etc/haproxy/wpadmin_gate_exempt.list

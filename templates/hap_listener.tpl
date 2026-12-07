@@ -191,8 +191,26 @@ frontend web
     # Cloudflare-fronted domains keep working: CF's edge matches
     # from_trusted_proxy, so its CF-Connecting-IP survives.
     acl from_trusted_proxy src -f /etc/haproxy/cloudflare_ips.list -f /etc/haproxy/trusted_proxies.list
+
+    # SECRET-AUTHENTICATED UPSTREAM PROXIES (proxy_auth.map, operator data).
+    # For a peer that must NOT be trusted by address alone -- typically a
+    # shared hosting server forwarding one migrated site's visitors here while
+    # DNS still points at it: every customer on that server can send requests
+    # from the same address. Each line is "<source ip/cidr> <sha256 hex of a
+    # shared secret>". A request from a listed source may set X-Real-IP (and
+    # nothing else: CF-Connecting-IP / X-Forwarded-For from it are always
+    # stripped below) only when it carries exactly one X-WHP-Proxy-Auth header
+    # whose SHA-256 equals that source's entry. Without it, or with a wrong
+    # one, the source is an ordinary client. The secret header is removed
+    # before any other rule, the WAF or a backend can see it; the edge never
+    # stores the secret itself.
+    http-request set-var(txn.pxauth_want) src,map_ip(/etc/haproxy/proxy_auth.map)
+    http-request set-var(txn.pxauth_got) req.fhdr(X-WHP-Proxy-Auth),sha2(256),hex,lower if { var(txn.pxauth_want) -m len 64 } { req.fhdr_cnt(X-WHP-Proxy-Auth) eq 1 }
+    http-request del-header X-WHP-Proxy-Auth
+    acl pxauth_ok var(txn.pxauth_got),strcmp(txn.pxauth_want) eq 0
+
     http-request del-header CF-Connecting-IP if !from_trusted_proxy
-    http-request del-header X-Real-IP        if !from_trusted_proxy
+    http-request del-header X-Real-IP        if !from_trusted_proxy !pxauth_ok
     http-request del-header X-Forwarded-For  if !from_trusted_proxy
 
     # Detect real client IP from proxy headers if they exist
