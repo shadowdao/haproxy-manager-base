@@ -1,7 +1,7 @@
 
 # Regular HTTP backend - uses http-server-close for better security and connection management
 backend {{ name }}-backend
-    option forwardfor
+    option forwardfor if-none
     # Pass the real client IP to backend (from proxy headers or direct connection)
     # This is crucial for container-level logging and security tools
     http-request set-header X-CLIENT-IP %[var(txn.real_ip)]
@@ -27,7 +27,7 @@ backend {{ name }}-sse-backend
     timeout server 6h
     timeout http-keep-alive 6h
 
-    option forwardfor
+    option forwardfor if-none
     # Pass the real client IP to backend (from proxy headers or direct connection)
     http-request set-header X-CLIENT-IP %[var(txn.real_ip)]
     http-request set-header X-Real-IP %[var(txn.real_ip)]
