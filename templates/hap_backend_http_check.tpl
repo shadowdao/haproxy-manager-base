@@ -1,6 +1,6 @@
 
 backend {{ name }}-backend
-    option forwardfor
+    option forwardfor if-none
     option httpchk
     # Pass the real client IP to backend (from proxy headers or direct connection)
     # This is crucial for container-level logging and security tools

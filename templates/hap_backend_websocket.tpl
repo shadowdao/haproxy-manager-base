@@ -6,7 +6,7 @@ backend {{ name }}-backend
     timeout server 6h
     timeout tunnel 6h
     timeout http-keep-alive 6h
-    option forwardfor
+    option forwardfor if-none
     http-request set-header X-CLIENT-IP %[var(txn.real_ip)]
     http-request set-header X-Real-IP %[var(txn.real_ip)]
     http-request set-header X-Forwarded-For %[var(txn.real_ip)]
@@ -23,7 +23,7 @@ backend {{ name }}-sse-backend
     timeout server 6h
     timeout tunnel 6h
     timeout http-keep-alive 6h
-    option forwardfor
+    option forwardfor if-none
     http-request set-header X-CLIENT-IP %[var(txn.real_ip)]
     http-request set-header X-Real-IP %[var(txn.real_ip)]
     http-request set-header X-Forwarded-For %[var(txn.real_ip)]
