@@ -208,9 +208,18 @@ frontend web
     http-request set-var(txn.pxauth_got) req.fhdr(X-WHP-Proxy-Auth),sha2(256),hex,lower if { var(txn.pxauth_want) -m len 64 } { req.fhdr_cnt(X-WHP-Proxy-Auth) eq 1 }
     http-request del-header X-WHP-Proxy-Auth
     acl pxauth_ok var(txn.pxauth_got),strcmp(txn.pxauth_want) eq 0
+    # What an authenticated proxy may put in X-Real-IP: exactly one value, a
+    # parseable public address. Loopback / private / link-local means the
+    # request started on the proxy host itself; it is then an ordinary client.
+    acl pxauth_xri_single req.hdr_cnt(X-Real-IP) eq 1
+    acl pxauth_xri_parses req.hdr_ip(X-Real-IP) -m found
+    acl pxauth_xri_private req.hdr_ip(X-Real-IP) 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
 
     http-request del-header CF-Connecting-IP if !from_trusted_proxy
     http-request del-header X-Real-IP        if !from_trusted_proxy !pxauth_ok
+    http-request del-header X-Real-IP        if !from_trusted_proxy !pxauth_xri_single
+    http-request del-header X-Real-IP        if !from_trusted_proxy !pxauth_xri_parses
+    http-request del-header X-Real-IP        if !from_trusted_proxy pxauth_xri_private
     http-request del-header X-Forwarded-For  if !from_trusted_proxy
 
     # Detect real client IP from proxy headers if they exist
@@ -228,6 +237,10 @@ frontend web
     http-request set-var(txn.real_ip) req.hdr_ip(X-Real-IP) if !has_cf_connecting_ip has_x_real_ip
     http-request set-var(txn.real_ip) req.hdr_ip(X-Forwarded-For,1) if !has_cf_connecting_ip !has_x_real_ip has_x_forwarded_for
     http-request set-var(txn.real_ip) src if !has_cf_connecting_ip !has_x_real_ip !has_x_forwarded_for
+    # A header that was honoured but does not parse as an address leaves
+    # txn.real_ip unset (tracking, IP blocks and the WAF would then see
+    # nothing): fall back to the TCP source.
+    http-request set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }
 
     # --- Connection & rate tracking ---
     stick-table type ip size 200k expire 10m store conn_cur,conn_rate(10s),http_req_rate(10s),http_err_rate(30s)

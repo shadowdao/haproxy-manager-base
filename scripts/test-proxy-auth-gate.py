@@ -98,6 +98,16 @@ class ProxyAuthStatic(unittest.TestCase):
             self.assertIsNotNone(m, h)
             self.assertNotIn('pxauth', m.group(1), '%s must never be unlocked by the secret' % h)
 
+    def test_x_real_ip_from_secret_must_be_single_parseable_public(self):
+        for cond in ('!pxauth_xri_single', '!pxauth_xri_parses', 'pxauth_xri_private'):
+            self.assertRegex(self.cfg, r'del-header X-Real-IP\s+if !from_trusted_proxy %s\n' % cond)
+        self.assertRegex(self.cfg, r'acl pxauth_xri_private req\.hdr_ip\(X-Real-IP\)[^\n]* 127\.0\.0\.0/8 ')
+
+    def test_unparseable_header_falls_back_to_src(self):
+        fb = self.idx('set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }')
+        self.assertLess(self.idx('set-var(txn.real_ip) src if !has_cf_connecting_ip'), fb)
+        self.assertLess(fb, self.idx('http-request track-sc0 var(txn.real_ip)'))
+
     def test_gate_precedes_strips_and_real_ip(self):
         self.assertLess(self.idx('acl pxauth_ok'), self.idx('del-header X-Real-IP'))
         self.assertLess(self.idx('del-header X-Real-IP'), self.idx('set-var(txn.real_ip)'))
@@ -256,6 +266,24 @@ class ProxyAuthEndToEnd(unittest.TestCase):
                                                ('X-Real-IP', self.VISITOR)]), self.VISITOR)
         self.assertEqual(self.fetch('listed', [('X-WHP-Proxy-Auth', SECRET),
                                                ('X-Forwarded-For', self.FORGED)]), '127.0.0.1')
+
+    def test_duplicate_or_joined_x_real_ip_is_refused(self):
+        self.assertEqual(self.fetch('listed', [('X-WHP-Proxy-Auth', SECRET),
+                                               ('X-Real-IP', self.VISITOR),
+                                               ('X-Real-IP', self.FORGED)]), '127.0.0.1')
+        self.assertEqual(self.fetch('listed', [('X-WHP-Proxy-Auth', SECRET),
+                                               ('X-Real-IP', '%s, %s' % (self.VISITOR, self.FORGED))]),
+                         '127.0.0.1')
+
+    def test_private_or_loopback_x_real_ip_is_refused(self):
+        for ip in ('127.0.0.1', '10.1.2.3', '192.168.1.5', '172.20.0.1', '::1'):
+            self.assertEqual(self.fetch('listed', [('X-WHP-Proxy-Auth', SECRET),
+                                                   ('X-Real-IP', ip)]), '127.0.0.1', ip)
+
+    def test_unparseable_x_real_ip_falls_back_to_src(self):
+        for v in ('garbage', '(null)', ''):
+            self.assertEqual(self.fetch('listed', [('X-WHP-Proxy-Auth', SECRET),
+                                                   ('X-Real-IP', v)]), '127.0.0.1', repr(v))
 
     def test_secret_from_an_unlisted_source_is_ignored(self):
         self.assertEqual(self.fetch('other', [('X-WHP-Proxy-Auth', SECRET),

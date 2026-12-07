@@ -231,8 +231,8 @@ class ForwardforEndToEnd(unittest.TestCase):
         listener = render_listener()
         gate_trusted = _gate_lines(listener, trusted)
         gate_direct = _gate_lines(listener, untrusted)
-        assert gate_trusted.count('set-var(txn.real_ip)') == 4, gate_trusted
-        assert gate_trusted.count('del-header') == 4, gate_trusted  # 3 gated headers + X-WHP-Proxy-Auth
+        assert gate_trusted.count('set-var(txn.real_ip)') == 5, gate_trusted
+        assert gate_trusted.count('del-header') == 7, gate_trusted  # 3 gated headers (X-Real-IP 4x) + X-WHP-Proxy-Auth
 
         cls.port_trusted = _free_port()
         cls.port_direct = _free_port()
