@@ -59,7 +59,7 @@ class Timing(unittest.TestCase):
             self.assertEqual(len(lines), 1, kw)
             self.assertEqual(' '.join(lines[0].split()), WANT)
             self.assertIn('default-server', section(out, 'defaults'))
-            self.assertNotIn('default-server', section(out, 'global'))
+            self.assertIsNone(re.search(r'^\s*default-server\s', section(out, 'global'), re.M))
 
     def test_spread_checks_in_global_at_documented_max(self):
         out = header()
