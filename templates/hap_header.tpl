@@ -68,13 +68,21 @@ global
     # SSL and Performance
     tune.ssl.default-dh-param 2048
 
-    # Pin the TLS key-exchange groups (order = preference): hybrid post-quantum
-    # ML-KEM first, then classical fallbacks. Without this we rely on the
+    # Pin the TLS key-exchange groups: hybrid post-quantum ML-KEM first, then
+    # classical fallbacks (Mozilla "intermediate"). Without this we rely on the
     # OpenSSL build's defaults, so a base-image/OpenSSL change could silently
-    # drop PQ key exchange. Applies to every `bind ... ssl` (none sets its own
-    # `curves`) and to HAProxy's outbound TLS (backends / health checks).
+    # drop PQ key exchange; an unknown name fails `haproxy -c` (build gate).
+    # bind: applies to every `bind ... ssl` incl. QUIC (none sets its own
+    # `curves`). OpenSSL 3.5 takes a group the client already sent a key share
+    # for without a HelloRetryRequest, so a client sending an X25519MLKEM768
+    # share (current browsers) gets it; one sending only an X25519 share gets
+    # X25519 in one round trip.
+    # server: outbound TLS (backends / `check ssl` health checks). The `*`
+    # sends key shares for BOTH X25519MLKEM768 and X25519, so a backend without
+    # ML-KEM (OpenSSL < 3.5) answers in one round trip instead of a
+    # HelloRetryRequest on every connection and health check.
     ssl-default-bind-curves X25519MLKEM768:X25519:P-256:P-384
-    ssl-default-server-curves X25519MLKEM768:X25519:P-256:P-384
+    ssl-default-server-curves *X25519MLKEM768:*X25519:P-256:P-384
 
     # Required by the `http-request normalize-uri` chain at the top of the
     # `web` frontend (hap_listener.tpl). normalize-uri is still flagged
