@@ -68,6 +68,14 @@ global
     # SSL and Performance
     tune.ssl.default-dh-param 2048
 
+    # Pin the TLS key-exchange groups (order = preference): hybrid post-quantum
+    # ML-KEM first, then classical fallbacks. Without this we rely on the
+    # OpenSSL build's defaults, so a base-image/OpenSSL change could silently
+    # drop PQ key exchange. Applies to every `bind ... ssl` (none sets its own
+    # `curves`) and to HAProxy's outbound TLS (backends / health checks).
+    ssl-default-bind-curves X25519MLKEM768:X25519:P-256:P-384
+    ssl-default-server-curves X25519MLKEM768:X25519:P-256:P-384
+
     # Required by the `http-request normalize-uri` chain at the top of the
     # `web` frontend (hap_listener.tpl). normalize-uri is still flagged
     # EXPERIMENTAL in HAProxy 3.0, and HAProxy REFUSES TO START without this
