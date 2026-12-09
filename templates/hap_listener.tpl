@@ -242,21 +242,30 @@ frontend web
     # nothing): fall back to the TCP source.
     http-request set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }
 
-    # Edge liveness probe (WHP haproxy-watchdog: curl http://localhost/.edge-health).
-    # Answered to ANY source with a static body that reveals nothing, BEFORE
-    # track-sc0 and every limit / tarpit / deny / IP-block / WAF rule, so the
-    # probe never depends on the caller's identity: the watchdog arrives from
-    # the client-net gateway, which every hairpinning tenant shares and can
-    # push over the global limits. Nothing earlier in this frontend can reject
-    # it: there are no tcp-request rules, the only earlier http-request rules
-    # are captures, URI normalisation and header/var bookkeeping, and the
-    # Coraza SPOE is an explicit send-spoe-group far below.
-    acl is_edge_health path /.edge-health
-    http-request return status 200 content-type text/plain string ok if is_edge_health
-
     # --- Connection & rate tracking ---
     stick-table type ip size 200k expire 10m store conn_cur,conn_rate(10s),http_req_rate(10s),http_err_rate(30s)
     http-request track-sc0 var(txn.real_ip)
+
+    # Edge liveness probes (WHP haproxy-watchdog, bash and Go: plain HTTP to
+    # http://localhost/.edge-health, older watchdogs http://localhost/; the
+    # in-container scripts/healthcheck.sh: http://127.0.0.1/). Answered with a
+    # static body that reveals nothing, to ANY source, AFTER track-sc0 (so
+    # probe floods are still counted) but BEFORE every limit / tarpit / deny /
+    # IP-block / WAF rule, so liveness never depends on the caller's identity:
+    # the watchdog arrives from the client-net gateway, which every
+    # hairpinning tenant shares and can push over the global limits. Nothing
+    # earlier in this frontend can reject them: there are no tcp-request
+    # rules, the only earlier http-request rules are captures, URI
+    # normalisation, header/var bookkeeping and track-sc0, and the Coraza SPOE
+    # is an explicit send-spoe-group far below.
+    #
+    # Only for Host localhost / 127.0.0.1 over plain HTTP, so customer domains
+    # do not expose the path. A forged `Host: localhost` from anywhere gets
+    # the same "ok": that host is unrouted (default splash) anyway.
+    acl is_edge_health path /.edge-health
+    acl edge_probe_host hdr(host),field(1,:),lower -m str localhost 127.0.0.1
+    http-request return status 200 content-type text/plain string ok if is_edge_health edge_probe_host !{ ssl_fc }
+    http-request return status 200 content-type text/plain string ok if { path / } edge_probe_host !{ ssl_fc }
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
     #

@@ -3168,6 +3168,18 @@ def parse_nbthread(raw):
         return None
     return int(raw)
 
+# HAPROXY_BRIDGE_GATEWAY entries already warned about: bridge_gateways() runs
+# on every config regeneration, so warn once per bad entry, not every time.
+_BRIDGE_GATEWAY_WARNED = set()
+
+
+def _warn_bridge_gateway_once(tok, why):
+    if tok in _BRIDGE_GATEWAY_WARNED:
+        return
+    _BRIDGE_GATEWAY_WARNED.add(tok)
+    logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: {why}")
+
+
 def bridge_gateways(raw=None):
     """Addresses rendered into `acl is_bridge_gateway` (hap_listener.tpl).
 
@@ -3192,10 +3204,10 @@ def bridge_gateways(raw=None):
         try:
             ip = ipaddress.IPv4Address(tok)
         except ValueError:
-            logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: expected a single IPv4 address")
+            _warn_bridge_gateway_once(tok, 'expected a single IPv4 address')
             continue
         if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip == ipaddress.IPv4Address('255.255.255.255'):
-            logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: not a usable unicast address")
+            _warn_bridge_gateway_once(tok, 'not a usable unicast address')
             continue
         if str(ip) not in out:
             out.append(str(ip))

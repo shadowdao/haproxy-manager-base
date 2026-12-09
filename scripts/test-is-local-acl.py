@@ -56,7 +56,8 @@ logging.FileHandler = (
 import haproxy_manager  # noqa: E402
 
 PRIVATE_POOLS = [ipaddress.ip_network(n) for n in
-                 ('172.16.0.0/12', '192.168.0.0/16', '10.0.0.0/8')]
+                 ('172.16.0.0/12', '192.168.0.0/16', '10.0.0.0/8',
+                  '100.64.0.0/10', 'fc00::/7')]
 # Representative addresses: the fleet's client-net gateway, a tenant on it,
 # Docker's default bridge gateway, the extremes of the /12, Docker's
 # 192.168 overflow pool and a 10/8 address.
@@ -150,7 +151,7 @@ class IsLocalScope(unittest.TestCase):
     def test_no_private_range(self):
         for n in self.nets:
             for pool in PRIVATE_POOLS:
-                if n.version == 4:
+                if n.version == pool.version:
                     self.assertFalse(n.overlaps(pool), '%s overlaps %s' % (n, pool))
         for addr in PRIVATE_SAMPLES:
             self.assertFalse(self.covers(addr), '%s is exempt via is_local' % addr)
@@ -186,9 +187,31 @@ class BridgeGatewayAcl(unittest.TestCase):
                          [['always_false']])
 
     def test_no_autodetection(self):
-        self.assertFalse(hasattr(haproxy_manager, '_route_default_gateways'),
-                         'gateway auto-detection must not come back: it re-exempts '
-                         'every hairpinning tenant')
+        # Gateway auto-detection must not come back: it re-exempts every
+        # hairpinning tenant. With the env var unset, nothing is returned even
+        # though this process certainly has a default route, and the function
+        # neither reads the routing table nor takes a route-file argument.
+        import inspect
+        self.assertFalse(hasattr(haproxy_manager, '_route_default_gateways'))
+        src = inspect.getsource(haproxy_manager.bridge_gateways)
+        self.assertNotIn('/proc/net/route', src)
+        self.assertEqual(list(inspect.signature(haproxy_manager.bridge_gateways).parameters),
+                         ['raw'])
+        saved = os.environ.pop('HAPROXY_BRIDGE_GATEWAY', None)
+        try:
+            self.assertEqual(haproxy_manager.bridge_gateways(), [])
+            self.assertEqual(haproxy_manager.bridge_gateways(None), [])
+        finally:
+            if saved is not None:
+                os.environ['HAPROXY_BRIDGE_GATEWAY'] = saved
+
+    def test_bad_entry_warned_once(self):
+        with self.assertLogs(haproxy_manager.logger, level='WARNING') as cm:
+            for _ in range(3):
+                haproxy_manager.bridge_gateways('198.51.100.0/24,junk-once')
+            haproxy_manager.logger.warning('sentinel')
+        hits = [r for r in cm.output if 'junk-once' in r]
+        self.assertEqual(len(hits), 1, cm.output)
 
     def test_explicit_opt_in_renders_exact_address(self):
         self.assertEqual(acl_args(render_listener(['172.18.0.1']), 'is_bridge_gateway'),
@@ -205,19 +228,31 @@ class BridgeGatewayAcl(unittest.TestCase):
 
 
 class EdgeHealthText(unittest.TestCase):
-    def test_health_return_is_unconditional_and_first(self):
+    PROBES = ('if is_edge_health edge_probe_host !{ ssl_fc }',
+              'if { path / } edge_probe_host !{ ssl_fc }')
+
+    def test_probe_returns_after_tracking_before_any_blocking_rule(self):
         lines = live_lines(render_listener())
         rets = [i for i, l in enumerate(lines)
-                if l.startswith('http-request return') and 'is_edge_health' in l]
-        self.assertEqual(len(rets), 1)
-        self.assertTrue(lines[rets[0]].endswith('if is_edge_health'), lines[rets[0]])
-        # Before tracking and before ANY rule that can deny / tarpit / reject /
-        # redirect / return / call the WAF.
+                if l.startswith('http-request return') and 'edge_probe_host' in l]
+        self.assertEqual(len(rets), 2)
+        for i, want in zip(rets, self.PROBES):
+            self.assertTrue(lines[i].startswith('http-request return status 200 '
+                                                'content-type text/plain string ok '), lines[i])
+            self.assertTrue(lines[i].endswith(want), lines[i])
+        track = next(i for i, l in enumerate(lines) if l.startswith('http-request track-sc0'))
+        self.assertLess(track, rets[0], 'probe floods must still be counted (track-sc0 first)')
         blocking = re.compile(r'^(http-request\s+(deny|tarpit|reject|redirect|return|'
-                              r'track-sc|send-spoe-group|silent-drop)|tcp-request)')
+                              r'send-spoe-group|silent-drop)|tcp-request)')
         first_block = next(i for i, l in enumerate(lines) if blocking.match(l))
-        self.assertEqual(first_block, rets[0], 'something can act before /.edge-health: '
+        self.assertEqual(first_block, rets[0], 'something can act before the probes: '
                          + lines[first_block])
+
+    def test_probe_host_is_loopback_names_only(self):
+        self.assertEqual(acl_args(render_listener(), 'edge_probe_host'),
+                         [['hdr(host),field(1,:),lower', '-m', 'str', 'localhost', '127.0.0.1']])
+        self.assertEqual(acl_args(render_listener(), 'is_edge_health'),
+                         [['path', '/.edge-health']])
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +264,8 @@ class EdgeHealthText(unittest.TestCase):
 # ---------------------------------------------------------------------------
 HAPROXY = shutil.which('haproxy')
 _KEEP = re.compile(
-    r'^(acl is_edge_health |http-request return .*is_edge_health|stick-table type ip |'
+    r'^(http-request normalize-uri |acl is_edge_health |acl edge_probe_host |'
+    r'http-request return .*edge_probe_host|stick-table type ip |'
     r'http-request track-sc0 |acl is_bridge_gateway |acl is_health_check |'
     r'http-request (deny|tarpit) .*sc_(http_req_rate|conn_rate|conn_cur|http_err_rate)\(0\)|'
     r'acl wp_batch_(path|route|route_enc) |acl has_wp_logged_in |'
@@ -244,8 +280,9 @@ def _free_port():
     return port
 
 
-def _get(port, path, timeout=5):
-    req = 'GET %s HTTP/1.1\r\nHost: site.example.com\r\nConnection: close\r\n\r\n' % path
+def _get(port, path, host='site.example.com', timeout=5):
+    """(status, body, seconds) for one HTTP/1.1 GET."""
+    req = 'GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' % (path, host)
     t0 = time.time()
     with socket.create_connection(('127.0.0.1', port), timeout=timeout) as s:
         s.sendall(req.encode())
@@ -255,20 +292,22 @@ def _get(port, path, timeout=5):
             if not chunk:
                 break
             buf += chunk
-    return int(buf.split(b'\r\n', 1)[0].split()[1]), time.time() - t0
+    head, _, body = buf.partition(b'\r\n\r\n')
+    return int(head.split(b'\r\n', 1)[0].split()[1]), body.decode('latin-1'), time.time() - t0
 
 
 class _Edge:
     def __init__(self, gateways):
         lines = [l for l in live_lines(render_listener(gateways)) if _KEEP.match(l)]
         joined = '\n'.join(lines)
-        for needle in ('http-request return status 200', 'track-sc0', 'acl is_bridge_gateway',
+        for needle in ('normalize-uri path-strip-dotdot full', 'if is_edge_health edge_probe_host',
+                       'if { path / } edge_probe_host', 'track-sc0', 'acl is_bridge_gateway',
                        'sc_http_err_rate(0) gt 100', 'if wp_batch_path'):
             assert needle in joined, 'extraction lost %r' % needle
         self.tmp = tempfile.mkdtemp(prefix='islocal-behaviour-')
         self.port = _free_port()
         conf = '\n'.join([
-            'global', '    maxconn 200',
+            'global', '    expose-experimental-directives', '    maxconn 200',
             'defaults', '    mode http', '    timeout connect 2s', '    timeout client 5s',
             '    timeout server 5s', '    timeout tarpit 1s',
             'frontend web', '    bind 127.0.0.1:%d' % self.port,
@@ -305,26 +344,41 @@ class _Edge:
     def push_errors(self, n=110):
         """n un-cookied /wp-json/batch/v1 requests: each is a 403 deny (WP gate)
         and counts toward http_err_rate."""
-        codes = [_get(self.port, '/wp-json/batch/v1')[0] for _ in range(n)]
-        return codes
+        return [_get(self.port, '/wp-json/batch/v1')[0] for _ in range(n)]
 
 
 @unittest.skipUnless(HAPROXY, 'SKIP: no haproxy binary on PATH (the image build has one)')
 class GatewayBehaviour(unittest.TestCase):
+    def test_probes_answer_only_for_loopback_host(self):
+        edge = _Edge([])
+        try:
+            self.assertEqual(_get(edge.port, '/.edge-health', 'localhost')[:2], (200, 'ok'))
+            self.assertEqual(_get(edge.port, '/.edge-health', 'localhost:80')[:2], (200, 'ok'))
+            self.assertEqual(_get(edge.port, '/', 'localhost')[:2], (200, 'ok'))
+            self.assertEqual(_get(edge.port, '/', '127.0.0.1')[:2], (200, 'ok'))
+            # A customer domain does not expose the probe ...
+            self.assertEqual(_get(edge.port, '/.edge-health')[:2], (200, 'site'))
+            self.assertEqual(_get(edge.port, '/')[:2], (200, 'site'))
+            # ... and the probe path cannot smuggle a gated path past the gates:
+            # normalize-uri resolves the dot-segment first.
+            self.assertEqual(_get(edge.port, '/.edge-health/../wp-json/batch/v1', 'localhost')[0], 403)
+        finally:
+            edge.close()
+
     def test_default_gateway_source_gets_global_limits_and_wp_gates(self):
         edge = _Edge([])  # production default: is_bridge_gateway always_false
         try:
-            self.assertEqual(_get(edge.port, '/')[0], 200)
             codes = edge.push_errors()
             self.assertEqual(codes[0], 403, 'WP batch gate did not apply')
             # Over 100 errors/30s: the global err-rate tarpit now applies.
-            status, took = _get(edge.port, '/')
+            status, _, took = _get(edge.port, '/')
             self.assertEqual(status, 403)
             self.assertGreaterEqual(took, 0.9, 'expected a tarpit delay, got %.2fs' % took)
-            # ... and /.edge-health still answers at once.
-            status, took = _get(edge.port, '/.edge-health')
-            self.assertEqual(status, 200)
-            self.assertLess(took, 0.5)
+            # ... while both watchdog probes still answer at once.
+            for path in ('/.edge-health', '/'):
+                status, body, took = _get(edge.port, path, 'localhost')
+                self.assertEqual((status, body), (200, 'ok'), path)
+                self.assertLess(took, 0.5, path)
         finally:
             edge.close()
 
@@ -333,8 +387,9 @@ class GatewayBehaviour(unittest.TestCase):
         try:
             codes = edge.push_errors()
             self.assertTrue(all(c == 403 for c in codes), 'WP batch gate must still apply')
-            status, took = _get(edge.port, '/')
-            self.assertEqual(status, 200, 'opted-in gateway should skip the global tarpit')
+            status, body, took = _get(edge.port, '/')
+            self.assertEqual((status, body), (200, 'site'),
+                             'opted-in gateway should skip the global tarpit')
             self.assertLess(took, 0.5)
         finally:
             edge.close()

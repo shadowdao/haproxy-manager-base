@@ -176,7 +176,7 @@ backend web_servers
 frontend stats
     bind *:8404
     # Restrict access to stats page
-    acl allowed_ips src 127.0.0.1 192.168.0.0/16 10.0.0.0/8
+    acl allowed_ips src 127.0.0.1
     http-request allow if allowed_ips
     http-request deny
     
