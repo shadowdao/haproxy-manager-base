@@ -3168,6 +3168,52 @@ def parse_nbthread(raw):
         return None
     return int(raw)
 
+# HAPROXY_BRIDGE_GATEWAY entries already warned about: bridge_gateways() runs
+# on every config regeneration, so warn once per bad entry, not every time.
+_BRIDGE_GATEWAY_WARNED = set()
+
+
+def _warn_bridge_gateway_once(tok, why):
+    if tok in _BRIDGE_GATEWAY_WARNED:
+        return
+    _BRIDGE_GATEWAY_WARNED.add(tok)
+    logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: {why}")
+
+
+def bridge_gateways(raw=None):
+    """Addresses rendered into `acl is_bridge_gateway` (hap_listener.tpl).
+
+    EMPTY BY DEFAULT: the ACL then renders `always_false`. Only an explicit
+    HAPROXY_BRIDGE_GATEWAY (container env; a comma list of single IPv4
+    addresses) enables it, exempting those addresses from the GLOBAL limits
+    only. There is deliberately no auto-detection: on WHP the client-net
+    gateway is where docker-proxy delivers every tenant that hairpins through
+    the host's public IP, so exempting it re-exempts all hairpinned tenant
+    traffic from the global limits. Only exact unicast addresses are accepted
+    (no CIDRs, no loopback/unspecified/multicast/link-local); anything else is
+    ignored with a warning, never widened."""
+    if raw is None:
+        raw = os.environ.get('HAPROXY_BRIDGE_GATEWAY')
+    raw = (raw or '').strip()
+    if not raw or raw.lower() in ('none', 'off', 'false', '0'):
+        return []
+    out = []
+    for tok in (t.strip() for t in raw.split(',')):
+        if not tok:
+            continue
+        try:
+            ip = ipaddress.IPv4Address(tok)
+        except ValueError:
+            _warn_bridge_gateway_once(tok, 'expected a single IPv4 address')
+            continue
+        if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip == ipaddress.IPv4Address('255.255.255.255'):
+            _warn_bridge_gateway_once(tok, 'not a usable unicast address')
+            continue
+        if str(ip) not in out:
+            out.append(str(ip))
+    return out
+
+
 def generate_config():
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -3287,6 +3333,7 @@ def generate_config():
             coraza_spoe_backend = coraza_spoe_backend,
             suspension_enabled = suspension_enabled,
             default_splash = default_splash,
+            bridge_gateways = bridge_gateways(),
         )
         config_parts.append(listener_block)
 
