@@ -72,6 +72,25 @@ RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && /usr/local/sbin/pkg-cache-repos.sh restore \
     && /out/catalog-extractor > /out/rules-catalog.json
 
+# WAF exclusion tests: runs the real Coraza + bundled CRS (the same pins as the
+# catalog stage / coraza-spoa tag) against app-exclusions.conf and the baked
+# overrides.conf, so an exclusion that stops working, or one that starts
+# letting an attack through, fails the image build instead of shipping. Runs for
+# the build platform. The runtime stage copies the marker file, which is what
+# makes BuildKit execute this stage at all (an unreferenced stage is skipped).
+FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.25 AS waftest
+ARG PKG_CACHE=
+COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
+COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/
+WORKDIR /src
+COPY app-exclusions.conf overrides.conf ./
+COPY waf-tests/ ./waf-tests/
+RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
+    && cd waf-tests \
+    && CGO_ENABLED=0 go test -count=1 ./... \
+    && /usr/local/sbin/pkg-cache-repos.sh restore \
+    && mkdir /out && echo passed > /out/waf-tests-passed
+
 # Distroless runtime: no shell, no package manager, no /tmp by default —
 # smallest attack surface for an exposed service. Audit log directory is
 # bind-mounted; coraza-spoa writes to it via direct file I/O (no shell needed).
@@ -86,9 +105,11 @@ COPY --from=build /out/coraza-spoa /coraza-spoa
 COPY config.yaml /etc/coraza-spoa/config.yaml
 COPY overrides.conf /etc/coraza/overrides.conf
 COPY pre-overrides.conf /etc/coraza/pre-overrides.conf
+COPY app-exclusions.conf /etc/coraza/app-exclusions.conf
 COPY local-overrides.conf /etc/coraza/local-overrides.conf
 COPY host-exceptions/ /etc/coraza/host-exceptions/
 COPY --from=catalog /out/rules-catalog.json /etc/coraza/rules-catalog.json
+COPY --from=waftest /out/waf-tests-passed /etc/coraza/waf-tests-passed
 
 # Audit log directory — bind-mount /var/log/coraza:/var/log/coraza from host
 # so logs persist across container restarts and AI Monitor can tail them.

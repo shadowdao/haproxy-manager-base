@@ -50,6 +50,8 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 | `Dockerfile` | Multi-stage build (golang:1.25 → distroless), pinned to upstream coraza-spoa tag |
 | `config.yaml` | SPOA listener config + one named application `haproxy` |
 | `overrides.conf` | Day-one enforce list (`ctl:ruleEngine=On` for high-confidence rule IDs) |
+| `app-exclusions.conf` | Built-in, pass-only, target-scoped CRS exclusions for specific applications (Dolibarr editor fields), loaded before the CRS rules; ids 992900001-099 |
+| `waf-tests/` | Go tests (real Coraza + CRS) that pin `app-exclusions.conf`; run in the image build (`waftest` stage) |
 | `README.md` | This file |
 
 ## Audit log
@@ -74,6 +76,8 @@ When a legitimate request triggers a blocked rule, the audit log shows the rule 
 
 1. **Per-rule exception** in `overrides.conf`: `SecRuleRemoveById <id>` (full disable) or `SecRuleRemoveTargetById <id> "<target>"` (targeted exception).
 2. **Drop from the enforce list**: remove the rule's ID range from the `ctl:ruleEngine=On` overrides; it falls back to detect-only.
+
+Application-specific false positives that are the same on every host (an editor that posts HTML) belong in `app-exclusions.conf`, not in `overrides.conf`: a `ctl:ruleRemoveTargetById` has to run before the CRS rule it exempts, so that file is included before `@owasp_crs/*.conf`. Keep each block gated on an application-specific signal, limited to named arguments and rules, add cases to `waf-tests/`, and run `cd coraza-spoa/waf-tests && go test ./...` (a few seconds once the modules are cached).
 
 After tuning, push the change — CI rebuilds, then `recreate coraza-spoa` on each host to apply.
 

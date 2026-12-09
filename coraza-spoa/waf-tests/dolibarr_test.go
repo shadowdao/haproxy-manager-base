@@ -1,0 +1,311 @@
+package waftests
+
+import (
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+const (
+	tok     = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	session = "DOLSESSID_0123456789abcdef0123456789abcdef01234567=abc123; DOLUSERCOOKIE_boxfilter=1"
+
+	// The signature that was blocked on whp01 (941100 + 941160) plus the
+	// `>(` that trips 932130 (`[<>]\(.*\)`) as in a "(555) ..." phone cell.
+	sigTable = `<table style="font-family: Arial, sans-serif; font-size: 12px; color:#333;" cellpadding="0" cellspacing="0"><tbody><tr><td style="padding-right:10px"><img src="https://example.com/logo.png" alt="Logo" width="120" /></td><td><strong>Jane Doe</strong><br />Phone: <a href="tel:+15551234567">(555) 123-4567</a><br /><a href="mailto:jane@example.com">jane@example.com</a><br /><a href="https://example.com" target="_blank">www.example.com</a></td></tr></tbody></table><p>Office</p>(Main)`
+	newsletter = `<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><style type="text/css">body{margin:0}.a{background:url('https://x.example/a.png')}</style><link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"></head><body><iframe src="https://www.youtube.com/embed/abc" width="560"></iframe><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg></body></html>`
+)
+
+func sess(r req) req {
+	if r.cookie == "" {
+		r.cookie = session
+	}
+	return r
+}
+
+func post(uri, ctype string, kv ...string) req {
+	r := req{uri: uri, ctype: ctype}
+	if ctype == mpType {
+		r.body = multipart(kv...)
+	} else {
+		r.body = form(kv...)
+	}
+	return sess(r)
+}
+
+// One WAF per profile; building the whole CRS takes a few seconds.
+func wafEnforce(t *testing.T) (with, without func(req) verdict) {
+	t.Helper()
+	w := getWAF(t, true, true)
+	c := getWAF(t, false, true)
+	return func(r req) verdict { return run(w, r) }, func(r req) verdict { return run(c, r) }
+}
+
+func mustPass(t *testing.T, name string, v verdict) {
+	t.Helper()
+	if v.blocked {
+		t.Errorf("%s: blocked by %d, matched %v where %v", name, v.rule, v.ids(), v.where)
+	}
+}
+
+func mustBlock(t *testing.T, name string, v verdict) {
+	t.Helper()
+	if !v.blocked {
+		t.Errorf("%s: NOT blocked, matched %v", name, v.ids())
+	}
+}
+
+// applied reports whether one of the exclusion's apply rules (992900031-35) ran.
+func applied(v verdict) bool {
+	for id := 992900031; id <= 992900035; id++ {
+		if v.matched[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func matchedOn(v verdict, id int, arg string) bool {
+	for _, w := range v.where[id] {
+		if strings.EqualFold(w, "ARGS:"+arg) {
+			return true
+		}
+	}
+	return false
+}
+
+// The reported incident, both encodings the Dolibarr user form can post
+// (the edit form is multipart because of the photo upload).
+func TestSignatureSave(t *testing.T) {
+	with, without := wafEnforce(t)
+	for _, ct := range []string{urlenc, mpType} {
+		r := post("/user/card.php?id=7", ct, "token", tok, "action", "update", "id", "7",
+			"lastname", "Doe", "firstname", "Jane", "login", "jdoe", "signature", sigTable)
+		c := without(r)
+		mustBlock(t, ct+" control (no exclusion)", c)
+		for _, id := range []int{932130, 941100, 941160} {
+			if !matchedOn(c, id, "signature") {
+				t.Errorf("%s control: rule %d did not match ARGS:signature (matched %v)", ct, id, c.where)
+			}
+		}
+		if c.rule != 949110 {
+			t.Errorf("%s control: blocked by %d, want 949110", ct, c.rule)
+		}
+		v := with(r)
+		mustPass(t, ct+" with exclusion", v)
+		if !applied(v) {
+			t.Errorf("%s: the apply rule did not run", ct)
+		}
+		for _, id := range []int{932130, 941100, 941160} {
+			if matchedOn(v, id, "signature") {
+				t.Errorf("%s: rule %d still matched ARGS:signature", ct, id)
+			}
+		}
+	}
+}
+
+// Every editor argument of every group passes with HTML, and the same HTML in
+// an argument of the same page that is NOT an editor field still blocks.
+func TestGroupsAndArgs(t *testing.T) {
+	with, without := wafEnforce(t)
+	cases := []struct {
+		path string
+		arg  string
+	}{
+		{"/user/card.php?id=7", "signature"},
+		{"/user/card.php?id=7", "note_public"},
+		{"/user/card.php?id=7", "note_private"},
+		{"/user/virtualcard.php?id=7", "USER_PUBLIC_MORE"},
+		{"/admin/mails.php", "MAIN_MAIL_DEFAULT_SIGNATURE_FOR_ALL_USERS"},
+		{"/admin/mails_senderprofile_list.php", "signature"},
+		{"/admin/mails_templates.php", "content"},
+		{"/admin/mails_templates.php", "content-12"},
+		{"/comm/mailing/card.php", "bodyemail"},
+		{"/comm/action/card.php", "note"},
+		{"/comm/propal/card.php?id=3", "note_public"},
+		{"/comm/propal/card.php?id=3", "note_private"},
+		{"/comm/propal/card.php?id=3", "dp_desc"},
+		{"/comm/propal/card.php?id=3", "product_desc"},
+		{"/comm/propal/card.php?id=3", "message"},
+		{"/commande/card.php?id=3", "np_desc"},
+		{"/compta/facture/card.php?facid=3", "description"},
+		{"/product/card.php?id=3", "description"},
+		{"/projet/card.php?id=3", "desc"},
+		{"/core/note.php?id=3&element=propal", "note_public"},
+		{"/ticket/card.php?track_id=abc", "message"},
+		{"/dolibarr/htdocs/user/card.php?id=7", "signature"},
+		{"/crm/user/card.php?id=7", "signature"},
+	}
+	for _, c := range cases {
+		for _, ct := range []string{urlenc, mpType} {
+			r := post(c.path, ct, "token", tok, "action", "update", c.arg, newsletter+sigTable)
+			if got := without(r); !got.blocked {
+				t.Errorf("%s %s %s control: expected the false positive, got none (matched %v)", c.path, c.arg, ct, got.ids())
+			}
+			mustPass(t, c.path+" "+c.arg+" "+ct, with(r))
+		}
+	}
+}
+
+// What still blocks on the Dolibarr pages themselves.
+func TestStillBlocks(t *testing.T) {
+	with, _ := wafEnforce(t)
+	xss := []string{
+		`<script>alert(1)</script>`,
+		`<img src=x onerror=alert(1)>`,
+		`<a href="javascript:alert(1)">x</a>`,
+		`<p onclick="alert(1)">x</p>`,
+	}
+	for _, ct := range []string{urlenc, mpType} {
+		// Same page, an argument that is not an editor field.
+		for _, p := range xss {
+			for _, arg := range []string{"lastname", "firstname", "login", "email", "office_phone", "job"} {
+				mustBlock(t, ct+" non-editor "+arg+" "+p,
+					with(post("/user/card.php?id=7", ct, "token", tok, "action", "update", arg, p, "signature", "ok")))
+			}
+			// The exclusion is NOT a pass for script payloads in the editor field.
+			mustBlock(t, ct+" signature "+p,
+				with(post("/user/card.php?id=7", ct, "token", tok, "action", "update", "signature", p)))
+		}
+		// Classic attacks in the editor field and elsewhere on the page.
+		for _, p := range []string{`' OR 1=1 --`, `1 UNION SELECT user,password FROM llx_user`, `; cat /etc/passwd`, `../../../../etc/passwd`, `<?php system($_GET[c]); ?>`} {
+			mustBlock(t, ct+" signature attack "+p,
+				with(post("/user/card.php?id=7", ct, "token", tok, "signature", "<p>hi</p>"+p)))
+			mustBlock(t, ct+" login attack "+p,
+				with(post("/user/card.php?id=7", ct, "token", tok, "login", p, "signature", "<p>hi</p>")))
+		}
+		// Rules outside the exclusion list still fire inside the editor field:
+		// an inline base64 image trips unix-command rules (932235/932260).
+		mustBlock(t, ct+" data URI image still scored",
+			with(post("/user/card.php?id=7", ct, "token", tok, "signature",
+				`<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" />`)))
+	}
+	// An editor argument of a DIFFERENT group does not get the exclusion.
+	mustBlock(t, "signature on mailing page", with(post("/comm/mailing/card.php", urlenc, "token", tok, "signature", sigTable)))
+	mustBlock(t, "bodyemail on user page", with(post("/user/card.php?id=7", urlenc, "token", tok, "bodyemail", sigTable)))
+	mustBlock(t, "content-N on user page", with(post("/user/card.php?id=7", urlenc, "token", tok, "content-12", sigTable)))
+	mustBlock(t, "content-abc on templates page", with(post("/admin/mails_templates.php", urlenc, "token", tok, "content-abc", sigTable)))
+	mustBlock(t, "xcontent-12 on templates page", with(post("/admin/mails_templates.php", urlenc, "token", tok, "xcontent-12", sigTable)))
+}
+
+// The same HTML in `signature` where it is not Dolibarr still blocks.
+func TestNotDolibarr(t *testing.T) {
+	with, _ := wafEnforce(t)
+	body := func(r req) req { return r }
+	// Not a Dolibarr path, even with a perfect Dolibarr cookie + token.
+	for _, p := range []string{
+		"/wp-admin/admin-ajax.php", "/index.php", "/profile.php", "/account/user/card.php.bak",
+		"/api/user/card", "/user/card.html", "/a/b/c/user/card.php", "/user/card.php/extra",
+		"/user/../user/card.php", "//user/card.php", "/%75ser/card.php", "/user/./card.php",
+		"/User/card.php", "/admin/mails_templates.php.php", "/xuser/card.php",
+		"/wp-content/plugins/x/note.php", "/note.php",
+	} {
+		v := with(body(post(p, urlenc, "token", tok, "signature", sigTable)))
+		mustBlock(t, "non-dolibarr path "+p, v)
+		if applied(v) {
+			t.Errorf("non-dolibarr path %s: exclusion applied", p)
+		}
+	}
+	// Right path, missing / wrong gate.
+	r := post("/user/card.php?id=7", urlenc, "token", tok, "signature", sigTable)
+	nc := r
+	nc.cookie = "PHPSESSID=abc123; wordpress_logged_in_x=1"
+	mustBlock(t, "no Dolibarr cookie", with(nc))
+	badc := r
+	badc.cookie = "XDOLSESSID_0123456789abcdef0123456789abcdef01234567=1"
+	mustBlock(t, "cookie name only contains DOLSESSID_", with(badc))
+	badc.cookie = "DOLSESSID_x=1"
+	mustBlock(t, "cookie suffix too short", with(badc))
+	mustBlock(t, "no token", with(post("/user/card.php?id=7", urlenc, "signature", sigTable)))
+	mustBlock(t, "token not hex", with(post("/user/card.php?id=7", urlenc, "token", "zzzz0123456789abcdef0123456789ab", "signature", sigTable)))
+	mustBlock(t, "token too short", with(post("/user/card.php?id=7", urlenc, "token", "0123456789abcde", "signature", sigTable)))
+	mustBlock(t, "token twice", with(post("/user/card.php?id=7", urlenc, "token", tok, "token", tok, "signature", sigTable)))
+	mustBlock(t, "token only in the query string", with(sess(req{uri: "/user/card.php?id=7&token=" + tok, ctype: urlenc, body: form("signature", sigTable)})))
+	// GET is never excluded (the exclusion is POST only).
+	mustBlock(t, "GET with signature in the query", with(sess(req{method: "GET", uri: "/user/card.php?id=7&token=" + tok + "&signature=" + url.QueryEscape(sigTable)})))
+	// A query-borne copy of an editor argument next to a POST one.
+	mustBlock(t, "query copy of signature", with(post("/user/card.php?id=7&signature=%3Ctable%20style%3Dx%3E", urlenc, "token", tok, "signature", sigTable)))
+	mustBlock(t, "query copy, other case", with(post("/user/card.php?id=7&SIGNATURE=%3Ctable%20style%3Dx%3E", urlenc, "token", tok, "signature", "ok")))
+	mustBlock(t, "query copy via other group arg", with(post("/user/card.php?id=7&note_private=%3Ctable%20style%3Dx%3E", urlenc, "token", tok, "signature", sigTable)))
+	// Two Content-Type headers.
+	two := post("/user/card.php?id=7", urlenc, "token", tok, "signature", sigTable)
+	two.headers = map[string]string{"content-type": mpType}
+	mustBlock(t, "two Content-Type headers", with(two))
+	// JSON and XML bodies are not form posts: nothing is excluded.
+	for _, ct := range []string{"application/json", "text/xml"} {
+		j := sess(req{uri: "/user/card.php?id=7", ctype: ct, body: `{"token":"` + tok + `","signature":"` + strings.ReplaceAll(sigTable, `"`, `\"`) + `"}`})
+		if v := with(j); applied(v) {
+			t.Errorf("body %s: exclusion applied", ct)
+		}
+	}
+	// A multipart body Go cannot parse is not excluded (the request is not understood).
+	bad := sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: "--XB\r\nContent-Disposition: form-data; name=\"a\"\r\nJunkHeaderNoColon\r\n\r\n1\r\n--XB\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n" + tok + "\r\n--XB\r\nContent-Disposition: form-data; name=\"signature\"\r\n\r\n" + sigTable + "\r\n--XB--\r\n"})
+	if v := with(bad); applied(v) {
+		t.Errorf("unparseable multipart: exclusion applied")
+	}
+	// Truncated multipart (edge sends partial bodies): the excluded arg is
+	// still inspected only for the rest; the request must not become blockable
+	// or passable differently from the rules above, it just must not panic.
+	_ = with(sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: multipart("token", tok, "signature", sigTable)[:200]}))
+	// A non-POST method on the exact page.
+	mustBlock(t, "PUT", with(sess(req{method: "PUT", uri: "/user/card.php?id=7", ctype: urlenc, body: form("token", tok, "signature", sigTable)})))
+}
+
+// The file's own invariants: pass-only, target-scoped, reserved ids, never 949.
+func TestFileInvariants(t *testing.T) {
+	b, err := os.ReadFile(abs("../app-exclusions.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := regexp.MustCompile(`(?m)^\s*#.*$`).ReplaceAllString(string(b), "")
+	txt = strings.ReplaceAll(txt, "\\\n", " ")
+	idRx := regexp.MustCompile(`\bid:(\d+)`)
+	ids := idRx.FindAllStringSubmatch(txt, -1)
+	if len(ids) < 10 {
+		t.Fatalf("found only %d rule ids", len(ids))
+	}
+	seen := map[string]bool{}
+	for _, m := range ids {
+		if m[1] < "992900001" || m[1] > "992900099" || len(m[1]) != 9 {
+			t.Errorf("rule id %s outside the reserved 992900001-992900099", m[1])
+		}
+		if seen[m[1]] {
+			t.Errorf("duplicate rule id %s", m[1])
+		}
+		seen[m[1]] = true
+	}
+	for _, bad := range []string{",deny", ",block", ",drop", ",redirect", "ctl:ruleEngine", "ctl:ruleRemoveById", "ctl:ruleRemoveByTag", "ctl:ruleRemoveByMsg", "SecRuleRemove", "SecRuleUpdate", "SecAction", "ctl:requestBodyProcessor", "ctl:forceRequestBodyVariable"} {
+		if strings.Contains(txt, bad) {
+			t.Errorf("file contains %q", bad)
+		}
+	}
+	allowed := map[string]bool{}
+	for _, r := range strings.Fields("921130 932130 941100 941130 941160 941170 941180 941190 941250 941260 941270 941280") {
+		allowed[r] = true
+	}
+	ctl := regexp.MustCompile(`ctl:ruleRemoveTargetById=(\d+);([A-Z_]+)(?::(/[^/,"]+/|[A-Za-z0-9_]+))?`)
+	n := 0
+	for _, m := range ctl.FindAllStringSubmatch(txt, -1) {
+		n++
+		if !allowed[m[1]] {
+			t.Errorf("ctl on rule %s is not in the reviewed list", m[1])
+		}
+		if m[2] != "ARGS" || m[3] == "" {
+			t.Errorf("ctl target %q must be ARGS:<name>", m[0])
+		}
+	}
+	if total := strings.Count(txt, "ctl:"); total != n {
+		t.Errorf("%d ctl actions but only %d are target-scoped ruleRemoveTargetById", total, n)
+	}
+	if strings.Contains(txt, "ctl:auditEngine") {
+		t.Errorf("unexpected ctl:auditEngine")
+	}
+	// Every SecRule that can act (apply rules) is pass,nolog.
+	for _, line := range regexp.MustCompile(`(?m)^SecRule .*$`).FindAllString(txt, -1) {
+		if strings.Contains(line, "id:") && !strings.Contains(line, ",pass,") {
+			t.Errorf("rule without pass action: %s", line)
+		}
+	}
+}

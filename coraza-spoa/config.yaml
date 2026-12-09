@@ -66,6 +66,11 @@ applications:
       # (loaded after CRS) instead.
       Include /etc/coraza/pre-overrides.conf
 
+      # Built-in, image-shipped application exclusions (Dolibarr editor
+      # fields). Pass-only, target-scoped ctl:ruleRemoveTargetById rules that
+      # must also run before the CRS rules they exempt. See the file header.
+      Include /etc/coraza/app-exclusions.conf
+
       Include @owasp_crs/*.conf
 
       # WHP-specific overrides — day-one enforce list, plus tuning for
