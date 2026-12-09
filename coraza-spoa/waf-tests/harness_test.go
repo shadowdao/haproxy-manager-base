@@ -152,7 +152,9 @@ func run(w coraza.WAF, r req) verdict {
 	for k, v := range r.headers {
 		tx.AddRequestHeader(k, v)
 	}
-	tx.AddRequestHeader("x-whp-waf-body", "complete")
+	if _, ok := r.headers["X-WHP-WAF-Body"]; !ok {
+		tx.AddRequestHeader("x-whp-waf-body", "complete")
+	}
 	if m != "GET" {
 		tx.AddRequestHeader("content-length", fmt.Sprint(len(r.body)))
 	}
