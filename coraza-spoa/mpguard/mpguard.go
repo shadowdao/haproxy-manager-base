@@ -21,12 +21,15 @@
 //     closing line), which makes the two parsers' split points identical.
 //  3. Content-Transfer-Encoding. Go's NextPart decodes quoted-printable (and
 //     deletes the header); PHP ignores the header and hands the raw bytes on.
-//  4. No closing delimiter at all (complete bodies only). Go hits EOF inside
+//  4. Long lines. PHP reads part headers and preamble lines through a
+//     5120-byte buffer and splits a longer line at the seam: padding can
+//     push a hidden Content-Disposition into a header of its own (PHP only).
+//  5. No closing delimiter at all (complete bodies only). Go hits EOF inside
 //     the last part and drops what it had buffered; PHP keeps the part.
 //
 // Check reports the first such shape. The Coraza plugin (plugin.go) records
-// the result in TX variables, and three deny rules in overrides.conf
-// (209646-209648) turn it into a 403, exactly like the rest of the 2096xx
+// the result in TX variables, and four deny rules in overrides.conf
+// (209646-209649) turn it into a 403, exactly like the rest of the 2096xx
 // multipart rules.
 //
 // TRUNCATION. The edge hands Coraza only the first 16 KB of a large body
@@ -65,6 +68,14 @@ const (
 	// TransferEncoding: a part Content-Transfer-Encoding other than 7bit, 8bit
 	// or binary (rule 209648).
 	TransferEncoding
+	// LongLine: a part header line, or a line before the first delimiter, of
+	// MaxLine bytes or more. PHP reads headers and preamble lines through a
+	// 5120-byte buffer (FILLUNIT) and splits a longer line at the buffer
+	// seam, so a header hidden after padding becomes a header of its own for
+	// PHP only (or a preamble line ends in a delimiter only PHP sees).
+	// Shares rule 209648 with TransferEncoding (part headers PHP reads
+	// differently).
+	LongLine
 	// Unterminated: a body the edge stamped complete that has no closing
 	// delimiter. Go hits EOF inside the last part and drops what it had not
 	// yet released (Coraza 3.7 ignores the io.ErrUnexpectedEOF); PHP keeps
@@ -82,9 +93,15 @@ func (k Kind) String() string {
 		return "transfer-encoding"
 	case Unterminated:
 		return "unterminated"
+	case LongLine:
+		return "long-line"
 	}
 	return "none"
 }
+
+// MaxLine bounds part header and preamble lines, well under PHP's 5120-byte
+// FILLUNIT (browsers and common clients send part headers far under 1 KB).
+const MaxLine = 4096
 
 // Finding is the first differential shape in a body.
 type Finding struct {
@@ -105,15 +122,27 @@ func Check(body []byte, boundary string, complete bool) Finding {
 	dash := make([]byte, 0, 2+len(boundary))
 	dash = append(append(dash, '-', '-'), boundary...)
 
+	first := true
 	for pos := 0; pos < len(body); {
 		k := bytes.Index(body[pos:], dash)
 		if k < 0 {
+			if first {
+				if off := longRun(body); off >= 0 {
+					return found(LongLine, off, "line before the first boundary of "+strconv.Itoa(MaxLine)+"+ bytes")
+				}
+			}
 			break
 		}
 		i := pos + k
 		pos = i + 1
 		if i > 0 && body[i-1] != '\n' {
 			continue // not at the start of a line: neither parser cares
+		}
+		if first {
+			first = false
+			if off := longRun(body[:i]); off >= 0 {
+				return found(LongLine, off, "line before the first boundary of "+strconv.Itoa(MaxLine)+"+ bytes")
+			}
 		}
 		// Go's delimiter is "\r\n--B" (or "--B" at the very start of the body).
 		crlfBefore := i == 0 || (i >= 2 && body[i-2] == '\r')
@@ -214,7 +243,13 @@ func checkHeaders(body []byte, s int) (f Finding, end int) {
 	for p := s; p < len(body); {
 		nl := bytes.IndexByte(body[p:], '\n')
 		if nl < 0 {
+			if len(body)-p >= MaxLine {
+				return found(LongLine, p, "part header line of "+strconv.Itoa(MaxLine)+"+ bytes"), -1
+			}
 			return Finding{}, -1 // header block cut by the window
+		}
+		if nl >= MaxLine {
+			return found(LongLine, p, "part header line of "+strconv.Itoa(MaxLine)+"+ bytes"), -1
 		}
 		lineStart := p
 		line := body[p : p+nl]
@@ -244,6 +279,23 @@ func checkHeaders(body []byte, s int) (f Finding, end int) {
 		}
 	}
 	return Finding{}, -1
+}
+
+// longRun returns the offset of the first run of MaxLine or more bytes without
+// an LF in b (complete or not: PHP splits it either way), or -1.
+func longRun(b []byte) int {
+	start := 0
+	for start < len(b) {
+		nl := bytes.IndexByte(b[start:], '\n')
+		if nl < 0 {
+			nl = len(b) - start
+		}
+		if nl >= MaxLine {
+			return start
+		}
+		start += nl + 1
+	}
+	return -1
 }
 
 func found(k Kind, off int, detail string) Finding {

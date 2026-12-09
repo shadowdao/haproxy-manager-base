@@ -19,6 +19,7 @@ const (
 	TXBareLF           = "whp_mp_bare_lf"
 	TXTransferEncoding = "whp_mp_cte"
 	TXUnterminated     = "whp_mp_unterminated"
+	TXLongLine         = "whp_mp_long_line"
 	TXDetail           = "whp_mp_raw_detail"
 )
 
@@ -41,6 +42,10 @@ var bufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 type guard struct{ inner plugintypes.BodyProcessor }
 
+// Init order: this package imports experimental/plugins, which imports
+// internal/bodyprocessors, so that package's init (which registers the
+// built-in "multipart") has run before this one. The linkname adds no init
+// dependency of its own; the import edge is what guarantees it.
 func init() {
 	inner, err := getBodyProcessor("multipart")
 	if err != nil || inner == nil {
@@ -98,6 +103,8 @@ func (g *guard) ProcessRequest(r io.Reader, v plugintypes.TransactionVariables, 
 				key = TXTransferEncoding
 			case Unterminated:
 				key = TXUnterminated
+			case LongLine:
+				key = TXLongLine
 			}
 			tx := v.TX()
 			tx.Set(key, []string{"1"})

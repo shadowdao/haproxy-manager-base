@@ -31,6 +31,7 @@ func legit() map[string]string {
 		"CTE 8bit/7bit any case":          part(cdMsg+"\r\ncontent-transfer-encoding: 8BIT", "x") + part(cdMsg+"\r\nContent-Transfer-Encoding:7bit ", "y") + closeB(),
 		"file with LF text":               part(cdFile, "line1\nline2\n--not-the-boundary\n") + closeB(),
 		"file mentions boundary mid-line": part(cdFile, "x --"+B+"\r\n") + closeB(),
+		"long filename (255)":             part(`Content-Disposition: form-data; name="f"; filename="`+strings.Repeat("x", 251)+`.txt"`, "x") + closeB(),
 		"preamble":                        "preamble text\r\n" + part(cdMsg, "x") + closeB(),
 	}
 	var b bytes.Buffer
@@ -96,6 +97,9 @@ func TestBypassesFlagged(t *testing.T) {
 		"QP on second part":                   {part(cdMsg, "a") + part(cdMsg+"\r\nContent-Transfer-Encoding: quoted-printable", "x") + closeB(), TransferEncoding},
 		"empty part, delimiter after headers": {"--" + B + "\r\n" + cdMsg + "\r\n\r\n--" + B + "\r\n" + cdMsg + "\r\n\r\nx\r\n" + closeB(), BareLF},
 		"empty part, close after headers":     {"--" + B + "\r\n" + cdMsg + "\r\n\r\n" + closeB(), BareLF},
+		"FILLUNIT seam header":                {"--" + B + "\r\nX-Pad: " + strings.Repeat("A", 5120-7) + `Content-Disposition: form-data; name="evil"` + "\r\n" + cdFile + "\r\n\r\n<script>\r\n" + closeB(), LongLine},
+		"long preamble line":                  {strings.Repeat("A", 5120) + "--" + B + "\r\n" + cdMsg + "\r\n\r\nx\r\n" + closeB(), LongLine},
+		"long header line cut by window":      {"--" + B + "\r\nX-Pad: " + strings.Repeat("A", 5000), LongLine},
 		"no close at all":                     {part(cdMsg, "a") + part(cdMsg, "<script>"), Unterminated},
 		"close never on its own line":         {part(cdMsg, "a") + "x--" + B + "--\r\n", Unterminated},
 		"QP after LWSP delimiter":             {"--" + B + " \r\n" + cdMsg + "\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx\r\n" + closeB(), BareLF},

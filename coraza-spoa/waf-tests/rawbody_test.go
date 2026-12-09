@@ -17,6 +17,9 @@ import (
 // what browsers, WordPress, CF7, Gravity Forms, curl, Go and Python send
 // passes, complete or truncated.
 
+var ruleFor = map[mpguard.Kind]int{mpguard.AfterClose: 209646, mpguard.BareLF: 209647,
+	mpguard.TransferEncoding: 209648, mpguard.LongLine: 209648, mpguard.Unterminated: 209649}
+
 func isRawBodyDeny(id int) bool { return id >= 209646 && id <= 209649 }
 
 func TestMpguardActive(t *testing.T) {
@@ -56,6 +59,15 @@ func rawBypasses(payload string) map[string]struct {
 		// io.ErrUnexpectedEOF), PHP hands the app "\t:" + payload.
 		"no closing boundary": {
 			mpPart(cd, "hello") + "--XB\r\n" + `Content-Disposition: form-data; name="evil"` + "\r\n\t:" + payload, 209649},
+		// Found by the PR #36 review, measured on PHP 8.3/8.5: PHP splits the
+		// 5120-byte header line at its FILLUNIT buffer seam, so the hidden
+		// Content-Disposition makes the part a field for PHP; Go reads one
+		// X-Pad header and the part is a file (content never inspected).
+		"header line split at PHP's 5 KB buffer": {
+			"--XB\r\nX-Pad: " + strings.Repeat("A", 5120-len("X-Pad: ")) + `Content-Disposition: form-data; name="evil"` + "\r\n" +
+				`Content-Disposition: form-data; name="safe"; filename="a.txt"` + "\r\n\r\n" + payload + "\r\n--XB--\r\n", 209648},
+		"preamble line split at PHP's 5 KB buffer": {
+			strings.Repeat("A", 5120) + "--XB\r\n" + evil + "\r\n--XB--\r\n", 209648},
 		"base64 field": {
 			mpPart(`Content-Disposition: form-data; name="evil"`+"\r\nContent-Transfer-Encoding: base64", payload) + "--XB--\r\n", 209648},
 	}
@@ -66,7 +78,7 @@ func TestRawBodyBypassesDenied(t *testing.T) {
 		for plName, pl := range map[string]string{"benign": "hello world", "rce": rcePayload, "xss": xssPayload, "sqli": sqliPayload} {
 			for name, c := range rawBypasses(pl) {
 				// The guard itself flags every case, whatever denies first.
-				if f := mpguard.Check([]byte(c.body), "XB", true); 209645+int(f.Kind) != c.rule {
+				if f := mpguard.Check([]byte(c.body), "XB", true); ruleFor[f.Kind] != c.rule {
 					t.Errorf("%s/%s: mpguard says %v (%s), want rule %d", plName, name, f.Kind, f.Detail, c.rule)
 				}
 				for _, stamp := range []string{"complete", "partial"} {

@@ -124,7 +124,7 @@ still gets every byte) and sets a TX variable that a deny rule in
 |---|---|---|
 | 209646 | non-whitespace after the closing `--B--` | Go stops there, PHP parses any `--B` line after it as a new part |
 | 209647 | a line starting with `--B` that is not exactly `--B` CRLF after a CRLF (bare LF before/after it, padding, trailing bytes), or a delimiter right after a part's header block | PHP splits at any `\n--B`, Go only at `\r\n--B` CRLF: a field hidden inside a file part |
-| 209648 | `Content-Transfer-Encoding` other than 7bit/8bit/binary | Go decodes quoted-printable before the rules see it, PHP does not |
+| 209648 | `Content-Transfer-Encoding` other than 7bit/8bit/binary, or a part header / preamble line of 4096+ bytes | Go decodes quoted-printable before the rules see it, PHP does not; PHP splits a line at its 5120-byte buffer seam, so a header hidden after padding exists for PHP only |
 | 209649 | no closing delimiter in a body the edge stamped `complete` | Go drops the unterminated last part at EOF, PHP keeps it |
 
 Truncated bodies (`X-WHP-WAF-Body: partial`, the edge's 16 KB cut, or no
