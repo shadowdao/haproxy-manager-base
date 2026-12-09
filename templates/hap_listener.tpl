@@ -247,7 +247,20 @@ frontend web
     http-request track-sc0 var(txn.real_ip)
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
-    acl is_local src 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+    #
+    # is_local must NEVER cover a Docker bridge range. The edge sits on the
+    # shared bridge client-net (Docker allocates it from 172.16.0.0/12, e.g.
+    # 172.18.0.0/16) next to every tenant site container, so a tenant that
+    # talks to the edge directly arrives from its own client-net address, and
+    # a tenant that hairpins to the host's public IP arrives from the
+    # client-net GATEWAY (docker-proxy, or Docker's hairpin MASQUERADE when
+    # userland-proxy is off). Both used to be exempt from every limit and gate
+    # that checks !is_local. The gateway is deliberately not exempt either:
+    # host-originated traffic (watchdog probe, panel checks) is low-volume and
+    # needs no exemption. 127.0.0.0/8 is the edge container's own loopback
+    # (scripts/healthcheck.sh). For any other genuinely trusted source, use
+    # trusted_ips.list / trusted_ips.map, not this ACL.
+    acl is_local src 127.0.0.0/8 10.0.0.0/8 192.168.0.0/16
     acl is_trusted_ip src -f /etc/haproxy/trusted_ips.list
     acl is_health_check path_beg /.well-known/acme-challenge
     acl is_whitelisted var(txn.real_ip),map_ip(/etc/haproxy/trusted_ips.map,0) -m int gt 0

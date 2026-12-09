@@ -20,6 +20,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Health-check timing**: `python3 scripts/test-health-check-timing.py` - runs in the image build; one `default-server inter 30s fastinter 10s downinter 30s rise 2 fall 3` in `defaults` + `spread-checks 50` in `global` (hap_header.tpl), never per server line; the Coraza SPOA server keeps `inter 2s`. Pins that a dead backend is still detected in <= 2 min and that `fastinter` (which sizes the post-reload start-up stagger window) stays >= 5s. Real `haproxy -c` coverage: the `check-timing`/`spread-checks` assertions in `scripts/validate-rendered-config.py`.
 - **Default splash**: `python3 scripts/test-default-splash.py` - offline (runs in the image build); unrouted hosts (server hostname, bare IP, unknown names) are answered by `http-request return ... file /haproxy/errors/default-splash.html` BEFORE the Coraza SPOE call, never for a routed host (`routed_hosts.list`/`routed_wildcards.list`, written by `generate_config()` from the routing rows and in the rollback set), never for ACME/blocked/suspended. Run it after touching the splash block, the routing ACL templates, or the domain loops in `generate_config()`. See README "Default Splash".
 - **gunicorn access logging**: `python3 scripts/test-gunicorn-access-logging.py` - real gunicorn; :8080 has no access log, :8000 access goes to `/var/log/haproxy/api-access.log` (rotated by `scripts/gunicorn-access-rotate.py`), nothing per-request on stdout (journald rate-limit/Graylog flood), gunicorn errors stay on stderr. See docs/logging.md. Run after touching start-up.sh's gunicorn lines.
+- **is_local scope**: `python3 scripts/test-is-local-acl.py` - offline; `is_local` must keep loopback and must not cover any Docker bridge range (172.16.0.0/12, the client-net subnet/gateway). Run it after touching `is_local` or the whitelist ACLs.
 - **Access log receiver**: `python3 scripts/test-access-log-receiver.py` - offline (runs in the image build); one datagram = one line (PRI stripped, control chars neutralised), size cap + gzip generations, write errors drop without raising, real UNIX-socket path. Run it after touching `haproxy-log-receiver.py` or the `log` line in `hap_header.tpl`.
 - **Manual Testing**: Run `curl` commands against `http://localhost:8000` endpoints as shown in README.md
 
@@ -145,7 +146,7 @@ re-reads it on reload, so a failed runtime command must degrade to
   - Concurrent connection limit: 500
   - Error rate limit: 100/30s
 - **Whitelist bypasses** (exempt from rate limits):
-  - `is_local` — RFC1918 private address ranges
+  - `is_local` — TCP source in 127.0.0.0/8 (the container's own loopback), 10.0.0.0/8, 192.168.0.0/16. **Never a Docker bridge range**: 172.16.0.0/12 was removed because `client-net` (allocated from it) is shared with every tenant container, and tenant hairpin traffic arrives from the client-net gateway. The gateway is intentionally not exempt. Pinned by `scripts/test-is-local-acl.py`
   - `is_trusted_ip` — source IPs listed in `trusted_ips.list`
   - `is_whitelisted` — real IPs (from proxy headers) matched in `trusted_ips.map`
 
