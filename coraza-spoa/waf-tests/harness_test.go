@@ -14,6 +14,11 @@ import (
 	"github.com/corazawaf/coraza/v3"
 	"github.com/jcchavezs/mergefs"
 	"github.com/jcchavezs/mergefs/io"
+
+	// The raw-body multipart pre-check the image compiles into coraza-spoa
+	// (coraza-spoa/mpguard): it wraps Coraza's multipart body processor and
+	// feeds rules 209646-209648, exactly as in the shipped binary.
+	_ "mpguard"
 )
 
 // The directive order mirrors coraza-spoa/config.yaml. The Go module versions

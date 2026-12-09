@@ -26,7 +26,7 @@ func mpReq(host, uri, ctype string, parts ...string) req {
 	return req{host: host, uri: uri, ctype: ctype, body: mpBody(parts...)}
 }
 
-func isDifferentialRule(id int) bool { return id >= 209630 && id <= 209640 }
+func isDifferentialRule(id int) bool { return id >= 209630 && id <= 209649 }
 
 // The deny rules of the set (209630 and 209635-209637 are pass-only counters).
 func isDifferentialDeny(id int) bool {
@@ -292,7 +292,7 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 			continue
 		}
 		id, _ := strconv.Atoi(m[1])
-		if id < 209630 || id > 209640 {
+		if id < 209630 || id > 209649 {
 			continue
 		}
 		seen[id] = true
@@ -309,7 +309,10 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 			t.Errorf("%d: pass rule carries a ctl", id)
 		}
 	}
-	for id := 209630; id <= 209640; id++ {
+	for id := 209630; id <= 209649; id++ {
+		if id >= 209641 && id <= 209645 {
+			continue // Dolibarr denies, app-exclusions.conf
+		}
 		if !seen[id] {
 			t.Errorf("rule %d missing", id)
 		}

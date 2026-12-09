@@ -45,12 +45,25 @@ RUN /usr/local/sbin/pkg-cache-repos.sh apt \
     && apt-get install -y --no-install-recommends git \
     && /usr/local/sbin/pkg-cache-repos.sh restore \
     && rm -rf /var/lib/apt/lists/*
+# mpguard: WHP's raw-body multipart pre-check (rules 209646-209649 in
+# overrides.conf). It is compiled INTO the upstream binary: its sources are
+# copied into the cloned module as internal/whpmpguard (tests and its own
+# go.mod left out, so it builds against exactly the Coraza the binary uses)
+# and a one-line file in package main imports it, which registers it in front
+# of Coraza's multipart body processor. The build fails if the binary does not
+# carry it (the TX variable name is a string constant in the package).
+COPY mpguard/ /whp/mpguard/
 # The source itself is cloned from GitHub over HTTPS (not proxied).
 RUN git clone --depth 1 --branch "${CORAZA_SPOA_VERSION}" \
         https://github.com/corazawaf/coraza-spoa.git . \
+    && mkdir internal/whpmpguard \
+    && cp /whp/mpguard/*.go internal/whpmpguard/ \
+    && rm -f internal/whpmpguard/*_test.go \
+    && printf 'package main\n\nimport _ "github.com/corazawaf/coraza-spoa/internal/whpmpguard"\n' > whp_mpguard.go \
     && eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && go mod download \
     && CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" go build -trimpath -ldflags='-s -w' -o /out/coraza-spoa . \
+    && grep -q whp_mp_unterminated /out/coraza-spoa \
     && /usr/local/sbin/pkg-cache-repos.sh restore
 
 # Catalog extractor: walks the bundled CRS at build time and emits
@@ -84,8 +97,10 @@ COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
 COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/
 WORKDIR /src
 COPY config.yaml pre-overrides.conf app-exclusions.conf overrides.conf local-overrides.conf ./
+COPY mpguard/ ./mpguard/
 COPY waf-tests/ ./waf-tests/
 RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
+    && (cd mpguard && CGO_ENABLED=0 go test -count=1 ./...) \
     && cd waf-tests \
     && CGO_ENABLED=0 go test -count=1 ./... \
     && /usr/local/sbin/pkg-cache-repos.sh restore \
