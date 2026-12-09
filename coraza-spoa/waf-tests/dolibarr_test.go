@@ -427,7 +427,7 @@ func TestFileInvariants(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, m := range ids {
-		if len(m[1]) == 6 && m[1] >= "209621" && m[1] <= "209625" {
+		if len(m[1]) == 6 && m[1] >= "209641" && m[1] <= "209645" {
 			continue // the command-substitution denies, checked below
 		}
 		if m[1] < "992900001" || m[1] > "992900099" || len(m[1]) != 9 {
@@ -438,8 +438,8 @@ func TestFileInvariants(t *testing.T) {
 		}
 		seen[m[1]] = true
 	}
-	// The only deny / engine flips: 209621-209625, ctl on the last chain link.
-	denyRx := regexp.MustCompile(`id:2096(2[1-5]),[^"]*?,deny,`)
+	// The only deny / engine flips: 209641-209645, ctl on the last chain link.
+	denyRx := regexp.MustCompile(`id:2096(4[1-5]),[^"]*?,deny,`)
 	if n := len(denyRx.FindAllString(txt, -1)); n != 5 {
 		t.Errorf("want exactly 5 deny rules, found %d", n)
 	}
