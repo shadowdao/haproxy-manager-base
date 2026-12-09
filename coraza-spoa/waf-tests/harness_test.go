@@ -28,6 +28,16 @@ import (
 //	withExcl=false:   the same, WITHOUT app-exclusions.conf (the control: shows
 //	                  the false positive is real and that the exclusion is what
 //	                  removes it).
+//
+// optIn is the exact rule shape WHP is to render into pre-overrides.conf (loaded
+// before app-exclusions.conf) for each host that enabled the dolibarr profile.
+const optIn = `
+SecRule &REQUEST_HEADERS:Host "@eq 1" \
+    "id:990000900,phase:1,pass,nolog,t:none,chain"
+SecRule REQUEST_HEADERS:Host "@rx ^(?:crm\.example\.com|erp\.example\.org)(?::[0-9]{1,5})?$" \
+    "t:none,t:lowercase,setvar:tx.whp_app_dolibarr=1"
+`
+
 func directives(withExcl, enforce bool) string {
 	excl := ""
 	if withExcl {
@@ -45,12 +55,13 @@ SecRequestBodyLimitAction ProcessPartial
 SecRequestBodyJsonDepthLimit 64
 Include @crs-setup.conf.example
 %s
+%s
 Include @owasp_crs/*.conf
 Include %s
 %s
 SecRuleEngine DetectionOnly
 SecAuditEngine Off
-`, excl, abs("../overrides.conf"), promo)
+`, optIn, excl, abs("../overrides.conf"), promo)
 }
 
 func abs(p string) string {
@@ -89,6 +100,7 @@ func getWAF(t *testing.T, withExcl, enforce bool) coraza.WAF {
 
 type req struct {
 	method  string
+	host    string
 	uri     string
 	cookie  string
 	ctype   string
@@ -122,7 +134,13 @@ func run(w coraza.WAF, r req) verdict {
 		m = "POST"
 	}
 	tx.ProcessURI(r.uri, m, "HTTP/1.1")
-	tx.AddRequestHeader("host", "crm.example.com")
+	h := r.host
+	if h == "" {
+		h = "crm.example.com"
+	}
+	if h != "-" {
+		tx.AddRequestHeader("host", h)
+	}
 	tx.AddRequestHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
 	tx.AddRequestHeader("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	if r.cookie != "" {

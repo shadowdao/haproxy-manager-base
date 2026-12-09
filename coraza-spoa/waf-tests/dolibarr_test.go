@@ -14,8 +14,8 @@ const (
 
 	// The signature that was blocked on whp01 (941100 + 941160) plus the
 	// `>(` that trips 932130 (`[<>]\(.*\)`) as in a "(555) ..." phone cell.
-	sigTable = `<table style="font-family: Arial, sans-serif; font-size: 12px; color:#333;" cellpadding="0" cellspacing="0"><tbody><tr><td style="padding-right:10px"><img src="https://example.com/logo.png" alt="Logo" width="120" /></td><td><strong>Jane Doe</strong><br />Phone: <a href="tel:+15551234567">(555) 123-4567</a><br /><a href="mailto:jane@example.com">jane@example.com</a><br /><a href="https://example.com" target="_blank">www.example.com</a></td></tr></tbody></table><p>Office</p>(Main)`
-	newsletter = `<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><style type="text/css">body{margin:0}.a{background:url('https://x.example/a.png')}</style><link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"></head><body><iframe src="https://www.youtube.com/embed/abc" width="560"></iframe><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg></body></html>`
+	sigTable   = `<table style="font-family: Arial, sans-serif; font-size: 12px; color:#333;" cellpadding="0" cellspacing="0"><tbody><tr><td style="padding-right:10px"><img src="https://example.com/logo.png" alt="Logo" width="120" /></td><td><strong>Jane Doe</strong><br />Phone: <a href="tel:+15551234567">(555) 123-4567</a><br /><a href="mailto:jane@example.com">jane@example.com</a><br /><a href="https://example.com" target="_blank">www.example.com</a></td></tr></tbody></table><p>Office</p>(Main)`
+	newsletter = `<!DOCTYPE html><html><head><style type="text/css">body{margin:0}.a{background:url('https://x.example/a.png')}</style><link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"></head><body><a href="https://www.youtube.com/watch?v=abc">video</a><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg></body></html>`
 )
 
 func sess(r req) req {
@@ -251,6 +251,133 @@ func TestNotDolibarr(t *testing.T) {
 	_ = with(sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: multipart("token", tok, "signature", sigTable)[:200]}))
 	// A non-POST method on the exact page.
 	mustBlock(t, "PUT", with(sess(req{method: "PUT", uri: "/user/card.php?id=7", ctype: urlenc, body: form("token", tok, "signature", sigTable)})))
+}
+
+// The exclusion is per-host opt-in: an identical, perfectly Dolibarr-shaped
+// request to a host that did not enable the profile (or to a look-alike Host)
+// still blocks, and the apply rules never run.
+func TestHostOptIn(t *testing.T) {
+	with, _ := wafEnforce(t)
+	base := post("/user/card.php?id=7", urlenc, "token", tok, "action", "update", "signature", sigTable)
+	mustPass(t, "enabled host", with(base))
+	for _, h := range []string{"crm.example.com:8443", "CRM.Example.COM", "erp.example.org"} {
+		r := base
+		r.host = h
+		v := with(r)
+		mustPass(t, "enabled host "+h, v)
+		if !applied(v) {
+			t.Errorf("host %s: apply rule did not run", h)
+		}
+	}
+	for _, h := range []string{"other.example.com", "wordpress.example.net", "example.com", "crm.example.com.evil.net",
+		"evilcrm.example.com", "crm.example.com@evil.net", "crm.example.com:abc", "crm.example.com,evil.net", "crm.example.com evil", "-", "203.0.113.5", "crm-example.com", "crmXexample.com"} {
+		r := base
+		r.host = h
+		v := with(r)
+		mustBlock(t, "non-enabled host "+h, v)
+		if applied(v) {
+			t.Errorf("host %q: exclusion applied", h)
+		}
+	}
+	// Two Host headers: the opt-in requires exactly one.
+	r := base
+	r.headers = map[string]string{"host": "other.example.com"}
+	mustBlock(t, "two Host headers", with(r))
+	// Opt-in is per profile, not a master switch: a non-Dolibarr path on an
+	// enabled host still blocks.
+	mustBlock(t, "enabled host, other path", with(post("/wp-admin/admin-ajax.php", urlenc, "token", tok, "signature", sigTable)))
+}
+
+// Rich text keeps its teeth: the narrower replacement rules still score
+// dangerous markup inside the excluded arguments, on every group.
+func TestRichTextStillDetected(t *testing.T) {
+	with, _ := wafEnforce(t)
+	targets := []struct{ path, arg string }{
+		{"/user/card.php?id=7", "signature"}, {"/admin/mails_templates.php", "content-12"},
+		{"/comm/mailing/card.php", "bodyemail"}, {"/comm/action/card.php", "note"},
+		{"/comm/propal/card.php?id=3", "note_private"},
+	}
+	bad := []string{
+		`<p>x</p><iframe src="https://x.example/"></iframe>`, `<object data="x.swf"></object>`, `<embed src="x.swf">`,
+		`<base href="https://evil.example/">`, `<meta http-equiv="refresh" content="0;url=https://evil.example">`,
+		`<form action="https://evil.example"><input name=a></form>`, `<script src="https://evil.example/x.js"></script>`,
+		`< script >alert(1)</ script >`, `<img src=https://x.example/a.png onerror=alert(1)>`, `<table style="a" onmouseover="x()"><tr><td>1</td></tr></table>`,
+		`<svg/onload=alert(1)>`, `<a href="javascript:alert(1)">x</a>`, `<a href="JaVaScRiPt&colon;alert(1)">x</a>`, `<a href="java&#x09;script:alert(1)">x</a>`,
+		`<a href="&#106;avascript:alert(1)">x</a>`, `<a href="%6Aavascript:alert(1)">x</a>`, `<a href="vbscript:msgbox(1)">x</a>`,
+		`<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">x</a>`, `<img src="data:image/svg+xml;base64,PHN2Zz4=">`,
+	}
+	for _, tg := range targets {
+		for _, ct := range []string{urlenc, mpType} {
+			for _, p := range bad {
+				v := with(post(tg.path, ct, "token", tok, tg.arg, "<p>Hello</p>"+p))
+				mustBlock(t, tg.path+" "+tg.arg+" "+ct+" "+p, v)
+				if !applied(v) {
+					t.Errorf("%s %s: exclusion not applied, so this does not test the replacement rules", tg.path, tg.arg)
+				}
+			}
+			// ordinary rich text still passes
+			for _, ok := range []string{sigTable, `<p><span style="color:#f00">Hi</span> <a href="https://x.example/?a=1&b=2">link</a><img src="https://x.example/a.png" /></p>`} {
+				mustPass(t, tg.path+" "+tg.arg+" "+ct+" ok", with(post(tg.path, ct, "token", tok, tg.arg, ok)))
+			}
+		}
+	}
+	// The replacement ids really are what blocks (not some other rule).
+	v := with(post("/user/card.php?id=7", urlenc, "token", tok, "signature", `<p>x</p><iframe src="https://x.example/"></iframe>`))
+	if !v.matched[992900041] {
+		t.Errorf("992900041 did not match: %v", v.ids())
+	}
+	v = with(post("/user/card.php?id=7", urlenc, "token", tok, "signature", `<a href="java&#x09;script:alert(1)">x</a>`))
+	if !v.matched[992900051] {
+		t.Errorf("992900051 did not match: %v", v.ids())
+	}
+}
+
+// Multipart parser differential: a part header that Go (Coraza) and PHP could
+// read differently must disable the exclusion for the whole request.
+func TestMultipartDifferential(t *testing.T) {
+	with, _ := wafEnforce(t)
+	part := func(hdr, val string) string { return "--XB\r\n" + hdr + "\r\n\r\n" + val + "\r\n" }
+	cd := func(n string) string { return `Content-Disposition: form-data; name="` + n + `"` }
+	mk := func(parts ...string) req {
+		return sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: strings.Join(parts, "") + "--XB--\r\n"})
+	}
+	tokp := part(cd("token"), tok)
+	good := mk(tokp, part(cd("signature"), sigTable))
+	mustPass(t, "plain multipart", with(good))
+	if !applied(with(good)) {
+		t.Fatal("plain multipart: exclusion did not apply")
+	}
+	for name, r := range map[string]req{
+		"name* ext param":         mk(tokp, part(`Content-Disposition: form-data; name="lastname"; name*=UTF-8''signature`, sigTable)),
+		"name* only":              mk(tokp, part(`Content-Disposition: form-data; name*=UTF-8''signature`, sigTable)),
+		"repeated name=":          mk(tokp, part(`Content-Disposition: form-data; name="lastname"; name="signature"`, sigTable)),
+		"repeated, reversed":      mk(tokp, part(`Content-Disposition: form-data; name="signature"; name="lastname"`, sigTable)),
+		"filename*":               mk(tokp, part(cd("signature")+`; filename*=UTF-8''x.txt`, sigTable)),
+		"filename* case":          mk(tokp, part(cd("signature")+`; FILENAME*=UTF-8''x.txt`, sigTable)),
+		"unquoted name":           mk(tokp, part(`Content-Disposition: form-data; name=signature`, sigTable)),
+		"single-quoted name":      mk(tokp, part(`Content-Disposition: form-data; name='signature'`, sigTable)),
+		"two CD, signature last":  mk(tokp, part(cd("lastname")+"\r\n"+cd("signature"), sigTable)),
+		"two CD, signature first": mk(tokp, part(cd("signature")+"\r\n"+cd("lastname"), sigTable)),
+		"three CD":                mk(tokp, part(cd("a")+"\r\n"+cd("signature")+"\r\n"+cd("b"), sigTable)),
+		"extra header":            mk(tokp, part(cd("signature")+"\r\nX-Foo: bar", sigTable)),
+		"name with space":         mk(tokp, part(`Content-Disposition: form-data; name="a signature"`, sigTable)),
+		"name with dot":           mk(tokp, part(`Content-Disposition: form-data; name="signature.x"`, sigTable)),
+		"escaped quote name":      mk(tokp, part(`Content-Disposition: form-data; name="a\"signature"`, sigTable)),
+		"token in odd part":       mk(part(`Content-Disposition: form-data; name*=UTF-8''token`, tok), part(cd("signature"), sigTable)),
+	} {
+		v := with(r)
+		if applied(v) {
+			t.Errorf("%s: exclusion applied", name)
+		}
+		// Every case also carries the markup that needs the exclusion; with the
+		// veto it must therefore not pass for a field PHP could read differently
+		// ONLY where Coraza actually sees ARGS:signature.
+		for _, id := range []int{941100, 941160} {
+			if v.matched[id] && !v.blocked {
+				t.Errorf("%s: rule %d matched but did not block", name, id)
+			}
+		}
+	}
 }
 
 // The file's own invariants: pass-only, target-scoped, reserved ids, never 949.
