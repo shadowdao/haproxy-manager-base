@@ -37,8 +37,9 @@ func isDifferentialDeny(id int) bool {
 // already scores; WHP's enforce profile blocks those on 949110 with or without
 // this change. For them only the absence of a differential deny is asserted.
 var crs920120Filename = map[string]bool{
-	"browser: %22-escaped quote in filename":        true,
-	"browser: apostrophe and semicolon in filename": true,
+	"browser: %22-escaped quote in filename":                true,
+	"Go multipart.Writer / curl: escaped quote in filename": true,
+	"browser: apostrophe and semicolon in filename":         true,
 }
 
 // both profiles: the image as shipped (detect-only + promotions) and WHP enforce.
@@ -104,7 +105,12 @@ func TestDifferentialShapesDenied(t *testing.T) {
 		add("single-quote span", p(`Content-Disposition: form-data; name='; filename="x.txt"; z='`))
 		add("single-quoted filename", p(cd+`; filename='x.txt'`))
 		add("backslash in quoted", p(`Content-Disposition: form-data; name="m\\"; filename="x.txt"; z="\\"`))
-		add("escaped quote", p(`Content-Disposition: form-data; name="a\"b"; filename="x.txt"`))
+		add("escaped backslash", p(`Content-Disposition: form-data; name="a\\"; filename="x.txt"`))
+		add("lone backslash", p(cd+`; filename="a\b.txt"`))
+		add("duplicate unrelated param", p(cd+`; filename="x.php"; foo="a"; foo="b"`))
+		add("extra param", p(cd+`; filename="x.txt"; size=10`))
+		add("filename before name", p(`Content-Disposition: form-data; filename="x.txt"; name="msg"`))
+		add("filename only", p(`Content-Disposition: form-data; filename="x.txt"`))
 		add("not form-data", p(`Content-Disposition: attachment; name="msg"; filename="x.txt"`))
 		add("no params value", p(`Content-Disposition: form-data; filename`))
 		add("empty unquoted filename", p(cd+`; filename=`))
@@ -122,6 +128,8 @@ func TestDifferentialShapesDenied(t *testing.T) {
 			"multipart/form-data; BOUNDARY=XB",
 			"multipart/form-data ; boundary=XB",
 			"multipart/form-data, boundary=XB",
+			"multipart/form-data; charset=utf-8; boundary=XB; charset=iso-8859-1",
+			"multipart/form-data; charset=utf-8; boundary=XB; charset=utf-8",
 			"multipart/form-data; boundary=\"X\\B\"",
 			"multipart/form-data; boundary=",
 			"multipart/form-data",
@@ -193,6 +201,8 @@ func TestLegitMultipartPasses(t *testing.T) {
 			file("doc", "Résumé – José CV 履歴書 (final).pdf", "application/pdf", "%PDF-1.4 hello")),
 		"browser: %22-escaped quote in filename": mpReq("www.example.com", "/upload.php", wk,
 			file("doc", "say %22hi%22.txt", "text/plain", "hello")),
+		"Go multipart.Writer / curl: escaped quote in filename": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("doc")+`; filename="say \"hi\".txt"`+"\r\nContent-Type: text/plain", "hello")),
 		"browser: apostrophe and semicolon in filename": mpReq("www.example.com", "/upload.php", wk,
 			file("doc", "John's notes; v2 = final.txt", "text/plain", "hello")),
 		"browser: empty file input": mpReq("www.example.com", "/upload.php", wk,
