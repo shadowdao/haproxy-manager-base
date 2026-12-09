@@ -3168,58 +3168,39 @@ def parse_nbthread(raw):
         return None
     return int(raw)
 
-def _route_default_gateways(route_file='/proc/net/route'):
-    """IPv4 default gateway(s) from the kernel routing table (same parsing as
-    haproxy_gunicorn_worker._default_gateways; not imported from there because
-    that module patches gunicorn at import time)."""
-    gws = []
-    try:
-        with open(route_file) as fh:
-            next(fh, None)
-            for line in fh:
-                f = line.split()
-                if len(f) >= 4 and f[1] == '00000000' and int(f[3], 16) & 0x2:
-                    gws.append(str(ipaddress.IPv4Address(int(f[2], 16).to_bytes(4, 'little'))))
-    except (OSError, ValueError):
-        pass
-    return gws
-
-
-def bridge_gateways(raw=None, route_file='/proc/net/route'):
+def bridge_gateways(raw=None):
     """Addresses rendered into `acl is_bridge_gateway` (hap_listener.tpl).
 
-    On WHP this is the client-net gateway: host-side callers (the WHP
-    haproxy-watchdog's curl http://localhost/) and every tenant that hairpins
-    through the host's public IP arrive from it via docker-proxy, so it is ONE
-    shared identity in the `web` stick table. It is exempted from the GLOBAL
-    limits only (never from the WordPress gates), so one tenant cannot tarpit
-    the watchdog / everyone's hairpinned loopback.
-
-    HAPROXY_BRIDGE_GATEWAY (container env) overrides auto-detection: a comma
-    list of single IPv4 addresses, or `none` to exempt nothing. Unset -> the
-    container's IPv4 default gateway(s). Only exact unicast addresses are
-    accepted (no CIDRs, no loopback/unspecified/multicast); anything else is
-    ignored with a warning. Returns [] when nothing usable is found, and the
-    template then renders an ACL that matches nothing."""
+    EMPTY BY DEFAULT: the ACL then renders `always_false`. Only an explicit
+    HAPROXY_BRIDGE_GATEWAY (container env; a comma list of single IPv4
+    addresses) enables it, exempting those addresses from the GLOBAL limits
+    only. There is deliberately no auto-detection: on WHP the client-net
+    gateway is where docker-proxy delivers every tenant that hairpins through
+    the host's public IP, so exempting it re-exempts all hairpinned tenant
+    traffic from the global limits. Only exact unicast addresses are accepted
+    (no CIDRs, no loopback/unspecified/multicast/link-local); anything else is
+    ignored with a warning, never widened."""
     if raw is None:
         raw = os.environ.get('HAPROXY_BRIDGE_GATEWAY')
     raw = (raw or '').strip()
-    if raw.lower() in ('none', 'off', 'false', '0'):
+    if not raw or raw.lower() in ('none', 'off', 'false', '0'):
         return []
-    tokens = [t.strip() for t in raw.split(',') if t.strip()] if raw else _route_default_gateways(route_file)
     out = []
-    for tok in tokens:
+    for tok in (t.strip() for t in raw.split(',')):
+        if not tok:
+            continue
         try:
             ip = ipaddress.IPv4Address(tok)
         except ValueError:
-            logger.warning(f"Ignoring bridge gateway {tok!r}: expected a single IPv4 address")
+            logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: expected a single IPv4 address")
             continue
         if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip == ipaddress.IPv4Address('255.255.255.255'):
-            logger.warning(f"Ignoring bridge gateway {tok!r}: not a usable unicast address")
+            logger.warning(f"Ignoring HAPROXY_BRIDGE_GATEWAY entry {tok!r}: not a usable unicast address")
             continue
         if str(ip) not in out:
             out.append(str(ip))
     return out
+
 
 def generate_config():
     try:

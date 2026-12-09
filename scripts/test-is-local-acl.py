@@ -10,9 +10,14 @@ is the container's own loopback only (scripts/healthcheck.sh probes
 http://127.0.0.1/) and must not overlap any private range.
 
 The client-net GATEWAY (where docker-proxy delivers host callers such as the
-WHP watchdog AND every hairpinning tenant) is one shared identity. It gets its
-own ACL, `is_bridge_gateway`, which is exempt from the GLOBAL limits only and
-never from the WordPress gates.
+WHP watchdog AND every hairpinning tenant) is one tenant-shared identity, so
+`is_bridge_gateway` matches NOTHING by default; only an explicit
+HAPROXY_BRIDGE_GATEWAY opts in, and even then it is exempt from the GLOBAL
+limits only, never from the WordPress gates. The watchdog instead probes
+/.edge-health, which is answered to any source before every limit.
+
+The GatewayBehaviour tests run the extracted production rules in a real
+haproxy (skipped without one; the image build has one).
 
 The ACL is read from the comment-stripped RENDERED config, so a commented-out
 or duplicated definition cannot satisfy these tests.
@@ -26,8 +31,12 @@ import ipaddress
 import logging
 import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 MODULE_DIR = os.path.abspath(
@@ -77,7 +86,7 @@ WP_GATE_RULES = (
 )
 
 
-def render_listener(bridge_gateways=('172.18.0.1',)):
+def render_listener(bridge_gateways=()):
     return haproxy_manager.template_env.get_template('hap_listener.tpl').render(
         crt_path='/etc/haproxy/certs',
         suspension_enabled=False,
@@ -164,45 +173,171 @@ class IsLocalScope(unittest.TestCase):
 
 
 class BridgeGatewayAcl(unittest.TestCase):
-    def test_renders_exact_gateway(self):
-        self.assertEqual(acl_args(render_listener(['172.18.0.1']), 'is_bridge_gateway'),
-                         [['src', '172.18.0.1']])
-
-    def test_undetermined_matches_nothing(self):
+    def test_default_matches_nothing(self):
+        # The production render path: generate_config() passes
+        # bridge_gateways(), which is [] unless HAPROXY_BRIDGE_GATEWAY is set.
+        saved = os.environ.pop('HAPROXY_BRIDGE_GATEWAY', None)
+        try:
+            self.assertEqual(haproxy_manager.bridge_gateways(), [])
+        finally:
+            if saved is not None:
+                os.environ['HAPROXY_BRIDGE_GATEWAY'] = saved
         self.assertEqual(acl_args(render_listener([]), 'is_bridge_gateway'),
                          [['always_false']])
 
-    def test_env_override(self):
+    def test_no_autodetection(self):
+        self.assertFalse(hasattr(haproxy_manager, '_route_default_gateways'),
+                         'gateway auto-detection must not come back: it re-exempts '
+                         'every hairpinning tenant')
+
+    def test_explicit_opt_in_renders_exact_address(self):
+        self.assertEqual(acl_args(render_listener(['172.18.0.1']), 'is_bridge_gateway'),
+                         [['src', '172.18.0.1']])
+
+    def test_env_parsing(self):
         bg = haproxy_manager.bridge_gateways
         self.assertEqual(bg('172.19.0.1'), ['172.19.0.1'])
         self.assertEqual(bg(' 172.19.0.1 , 172.19.0.1,172.20.0.1'), ['172.19.0.1', '172.20.0.1'])
         self.assertEqual(bg('none'), [])
+        self.assertEqual(bg(''), [])
         # CIDRs, junk and non-unicast are dropped, never widened.
         self.assertEqual(bg('172.18.0.0/16,abc,0.0.0.0,127.0.0.1,224.0.0.1'), [])
 
-    def test_route_autodetect(self):
-        with tempfile.NamedTemporaryFile('w', suffix='.route', delete=False) as fh:
-            fh.write('Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n'
-                     'eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\n'
-                     'eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\n')
-        try:
-            self.assertEqual(haproxy_manager.bridge_gateways('', route_file=fh.name),
-                             ['172.18.0.1'])
-            self.assertEqual(haproxy_manager.bridge_gateways('', route_file='/nonexistent'), [])
-        finally:
-            os.unlink(fh.name)
 
-
-class EdgeHealth(unittest.TestCase):
-    def test_health_return_before_limits_and_gated(self):
+class EdgeHealthText(unittest.TestCase):
+    def test_health_return_is_unconditional_and_first(self):
         lines = live_lines(render_listener())
-        rets = [i for i, l in enumerate(lines) if 'is_edge_health' in l and l.startswith('http-request return')]
-        first_limit = next(i for i, l in enumerate(lines) if 'sc_http_req_rate(0)' in l and l.startswith('http-request'))
-        self.assertEqual(len(rets), 2)
-        self.assertTrue(all(i < first_limit for i in rets))
-        for i in rets:
-            self.assertTrue(lines[i].endswith('is_edge_health is_local')
-                            or lines[i].endswith('is_edge_health is_bridge_gateway'), lines[i])
+        rets = [i for i, l in enumerate(lines)
+                if l.startswith('http-request return') and 'is_edge_health' in l]
+        self.assertEqual(len(rets), 1)
+        self.assertTrue(lines[rets[0]].endswith('if is_edge_health'), lines[rets[0]])
+        # Before tracking and before ANY rule that can deny / tarpit / reject /
+        # redirect / return / call the WAF.
+        blocking = re.compile(r'^(http-request\s+(deny|tarpit|reject|redirect|return|'
+                              r'track-sc|send-spoe-group|silent-drop)|tcp-request)')
+        first_block = next(i for i, l in enumerate(lines) if blocking.match(l))
+        self.assertEqual(first_block, rets[0], 'something can act before /.edge-health: '
+                         + lines[first_block])
+
+
+# ---------------------------------------------------------------------------
+# Behaviour against the REAL haproxy binary (skips without one; the image build
+# has one). The production rules are extracted from the rendered template, not
+# re-typed. The client is 127.0.0.1 standing in for a source that arrives as
+# the client-net gateway, so the address-based exemptions that would match it
+# (is_local, is_trusted_ip, is_whitelisted) are stubbed to a TEST-NET address.
+# ---------------------------------------------------------------------------
+HAPROXY = shutil.which('haproxy')
+_KEEP = re.compile(
+    r'^(acl is_edge_health |http-request return .*is_edge_health|stick-table type ip |'
+    r'http-request track-sc0 |acl is_bridge_gateway |acl is_health_check |'
+    r'http-request (deny|tarpit) .*sc_(http_req_rate|conn_rate|conn_cur|http_err_rate)\(0\)|'
+    r'acl wp_batch_(path|route|route_enc) |acl has_wp_logged_in |'
+    r'http-request deny .*if wp_batch_)')
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _get(port, path, timeout=5):
+    req = 'GET %s HTTP/1.1\r\nHost: site.example.com\r\nConnection: close\r\n\r\n' % path
+    t0 = time.time()
+    with socket.create_connection(('127.0.0.1', port), timeout=timeout) as s:
+        s.sendall(req.encode())
+        buf = b''
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    return int(buf.split(b'\r\n', 1)[0].split()[1]), time.time() - t0
+
+
+class _Edge:
+    def __init__(self, gateways):
+        lines = [l for l in live_lines(render_listener(gateways)) if _KEEP.match(l)]
+        joined = '\n'.join(lines)
+        for needle in ('http-request return status 200', 'track-sc0', 'acl is_bridge_gateway',
+                       'sc_http_err_rate(0) gt 100', 'if wp_batch_path'):
+            assert needle in joined, 'extraction lost %r' % needle
+        self.tmp = tempfile.mkdtemp(prefix='islocal-behaviour-')
+        self.port = _free_port()
+        conf = '\n'.join([
+            'global', '    maxconn 200',
+            'defaults', '    mode http', '    timeout connect 2s', '    timeout client 5s',
+            '    timeout server 5s', '    timeout tarpit 1s',
+            'frontend web', '    bind 127.0.0.1:%d' % self.port,
+            '    acl is_local src 203.0.113.1',
+            '    acl is_trusted_ip src 203.0.113.2',
+            '    acl is_whitelisted src 203.0.113.3',
+            '    http-request set-var(txn.real_ip) src',
+            '    ' + joined.replace('\n', '\n    '),
+            '    http-request return status 200 content-type text/plain string site',
+            ''])
+        path = os.path.join(self.tmp, 'edge.cfg')
+        with open(path, 'w') as f:
+            f.write(conf)
+        chk = subprocess.run([HAPROXY, '-c', '-f', path], capture_output=True, text=True)
+        assert chk.returncode == 0, 'haproxy -c rejected:\n' + chk.stdout + chk.stderr
+        self.proc = subprocess.Popen([HAPROXY, '-db', '-f', path],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            try:
+                socket.create_connection(('127.0.0.1', self.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise AssertionError('haproxy did not start listening')
+
+    def close(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def push_errors(self, n=110):
+        """n un-cookied /wp-json/batch/v1 requests: each is a 403 deny (WP gate)
+        and counts toward http_err_rate."""
+        codes = [_get(self.port, '/wp-json/batch/v1')[0] for _ in range(n)]
+        return codes
+
+
+@unittest.skipUnless(HAPROXY, 'SKIP: no haproxy binary on PATH (the image build has one)')
+class GatewayBehaviour(unittest.TestCase):
+    def test_default_gateway_source_gets_global_limits_and_wp_gates(self):
+        edge = _Edge([])  # production default: is_bridge_gateway always_false
+        try:
+            self.assertEqual(_get(edge.port, '/')[0], 200)
+            codes = edge.push_errors()
+            self.assertEqual(codes[0], 403, 'WP batch gate did not apply')
+            # Over 100 errors/30s: the global err-rate tarpit now applies.
+            status, took = _get(edge.port, '/')
+            self.assertEqual(status, 403)
+            self.assertGreaterEqual(took, 0.9, 'expected a tarpit delay, got %.2fs' % took)
+            # ... and /.edge-health still answers at once.
+            status, took = _get(edge.port, '/.edge-health')
+            self.assertEqual(status, 200)
+            self.assertLess(took, 0.5)
+        finally:
+            edge.close()
+
+    def test_opt_in_gateway_exempt_from_global_limits_only(self):
+        edge = _Edge(['127.0.0.1'])  # HAPROXY_BRIDGE_GATEWAY=127.0.0.1 stand-in
+        try:
+            codes = edge.push_errors()
+            self.assertTrue(all(c == 403 for c in codes), 'WP batch gate must still apply')
+            status, took = _get(edge.port, '/')
+            self.assertEqual(status, 200, 'opted-in gateway should skip the global tarpit')
+            self.assertLess(took, 0.5)
+        finally:
+            edge.close()
 
 
 if __name__ == '__main__':

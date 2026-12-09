@@ -242,6 +242,18 @@ frontend web
     # nothing): fall back to the TCP source.
     http-request set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }
 
+    # Edge liveness probe (WHP haproxy-watchdog: curl http://localhost/.edge-health).
+    # Answered to ANY source with a static body that reveals nothing, BEFORE
+    # track-sc0 and every limit / tarpit / deny / IP-block / WAF rule, so the
+    # probe never depends on the caller's identity: the watchdog arrives from
+    # the client-net gateway, which every hairpinning tenant shares and can
+    # push over the global limits. Nothing earlier in this frontend can reject
+    # it: there are no tcp-request rules, the only earlier http-request rules
+    # are captures, URI normalisation and header/var bookkeeping, and the
+    # Coraza SPOE is an explicit send-spoe-group far below.
+    acl is_edge_health path /.edge-health
+    http-request return status 200 content-type text/plain string ok if is_edge_health
+
     # --- Connection & rate tracking ---
     stick-table type ip size 200k expire 10m store conn_cur,conn_rate(10s),http_req_rate(10s),http_err_rate(30s)
     http-request track-sc0 var(txn.real_ip)
@@ -256,16 +268,16 @@ frontend web
     # exempts a source from EVERY limit and WordPress gate below. Any other
     # genuinely trusted source belongs in trusted_ips.list / trusted_ips.map.
     acl is_local src 127.0.0.0/8 ::1
-    # is_bridge_gateway: the client-net gateway (rendered by
-    # haproxy_manager.bridge_gateways(); HAPROXY_BRIDGE_GATEWAY overrides,
-    # `none` disables; matches nothing when undetermined). Host-side callers
-    # (the WHP haproxy-watchdog's curl http://localhost/) AND every tenant that
-    # hairpins through the host's public IP arrive from it via docker-proxy, so
-    # it is ONE shared identity. It is exempt from the GLOBAL limits only, so
-    # one tenant cannot tarpit the watchdog (-> docker restart loop) or every
-    # other tenant's hairpinned loopback (wp-cron, Site Health). It is NOT
-    # exempt from the wp-login / xmlrpc / wp batch / wp-admin gates: those are
-    # exactly what tenants must not be able to bypass.
+    # is_bridge_gateway matches NOTHING by default. It is an explicit opt-in
+    # escape hatch: HAPROXY_BRIDGE_GATEWAY=<ipv4[,ipv4]> (container env,
+    # haproxy_manager.bridge_gateways()) renders `src <addr>` and exempts that
+    # address from the five GLOBAL limits below (never from the wp-login /
+    # xmlrpc / wp batch / wp-admin gates). On WHP the client-net gateway is
+    # where docker-proxy delivers BOTH host callers and every tenant that
+    # hairpins through the host's public IP, so enabling it re-exempts all
+    # hairpinned tenant traffic from the global limits. The trade-off of
+    # leaving it off: those tenants share one tracked identity, so one tenant
+    # can push it over a global limit and slow the others' loopback requests.
 {%- if bridge_gateways %}
     acl is_bridge_gateway src {{ bridge_gateways | join(' ') }}
 {%- else %}
@@ -274,13 +286,6 @@ frontend web
     acl is_trusted_ip src -f /etc/haproxy/trusted_ips.list
     acl is_health_check path_beg /.well-known/acme-challenge
     acl is_whitelisted var(txn.real_ip),map_ip(/etc/haproxy/trusted_ips.map,0) -m int gt 0
-
-    # Cheap edge liveness probe for loopback / host callers (a future WHP
-    # watchdog target instead of `curl http://localhost/`). Answered by HAProxy
-    # itself before any limit; other sources fall through to normal handling.
-    acl is_edge_health path /.edge-health
-    http-request return status 200 content-type text/plain string ok if is_edge_health is_local
-    http-request return status 200 content-type text/plain string ok if is_edge_health is_bridge_gateway
 
     # --- Rate limit rules (applied in order, first match wins) ---
     # Thresholds are generous to accommodate media-heavy sites where a
