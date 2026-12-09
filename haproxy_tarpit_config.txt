@@ -76,7 +76,7 @@ frontend web_frontend
     stick-table type ip size 200k expire 2h store gpc0,gpc1,gpc2,http_err_rate(30s),http_err_rate(300s),http_err_rate(3600s)
     
     # Whitelist trusted networks and monitoring systems
-    acl trusted_networks src 127.0.0.1 192.168.0.0/16 10.0.0.0/8
+    acl trusted_networks src 127.0.0.1
     acl monitoring_systems src -f /etc/haproxy/monitoring_ips.txt
     acl health_check path_beg /health /ping /status /.well-known/
     

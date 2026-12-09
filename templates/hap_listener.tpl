@@ -248,22 +248,39 @@ frontend web
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
     #
-    # is_local must NEVER cover a Docker bridge range. The edge sits on the
-    # shared bridge client-net (Docker allocates it from 172.16.0.0/12, e.g.
-    # 172.18.0.0/16) next to every tenant site container, so a tenant that
-    # talks to the edge directly arrives from its own client-net address, and
-    # a tenant that hairpins to the host's public IP arrives from the
-    # client-net GATEWAY (docker-proxy, or Docker's hairpin MASQUERADE when
-    # userland-proxy is off). Both used to be exempt from every limit and gate
-    # that checks !is_local. The gateway is deliberately not exempt either:
-    # host-originated traffic (watchdog probe, panel checks) is low-volume and
-    # needs no exemption. 127.0.0.0/8 is the edge container's own loopback
-    # (scripts/healthcheck.sh). For any other genuinely trusted source, use
-    # trusted_ips.list / trusted_ips.map, not this ACL.
-    acl is_local src 127.0.0.0/8 10.0.0.0/8 192.168.0.0/16
+    # is_local is the edge container's OWN loopback only (scripts/healthcheck.sh
+    # probes http://127.0.0.1/). It must never cover a private range: the edge
+    # sits on the shared Docker bridge client-net (allocated from
+    # 172.16.0.0/12, e.g. 172.18.0.0/16; Docker's default pools continue into
+    # 192.168.0.0/16) next to every tenant site container, and !is_local
+    # exempts a source from EVERY limit and WordPress gate below. Any other
+    # genuinely trusted source belongs in trusted_ips.list / trusted_ips.map.
+    acl is_local src 127.0.0.0/8 ::1
+    # is_bridge_gateway: the client-net gateway (rendered by
+    # haproxy_manager.bridge_gateways(); HAPROXY_BRIDGE_GATEWAY overrides,
+    # `none` disables; matches nothing when undetermined). Host-side callers
+    # (the WHP haproxy-watchdog's curl http://localhost/) AND every tenant that
+    # hairpins through the host's public IP arrive from it via docker-proxy, so
+    # it is ONE shared identity. It is exempt from the GLOBAL limits only, so
+    # one tenant cannot tarpit the watchdog (-> docker restart loop) or every
+    # other tenant's hairpinned loopback (wp-cron, Site Health). It is NOT
+    # exempt from the wp-login / xmlrpc / wp batch / wp-admin gates: those are
+    # exactly what tenants must not be able to bypass.
+{%- if bridge_gateways %}
+    acl is_bridge_gateway src {{ bridge_gateways | join(' ') }}
+{%- else %}
+    acl is_bridge_gateway always_false
+{%- endif %}
     acl is_trusted_ip src -f /etc/haproxy/trusted_ips.list
     acl is_health_check path_beg /.well-known/acme-challenge
     acl is_whitelisted var(txn.real_ip),map_ip(/etc/haproxy/trusted_ips.map,0) -m int gt 0
+
+    # Cheap edge liveness probe for loopback / host callers (a future WHP
+    # watchdog target instead of `curl http://localhost/`). Answered by HAProxy
+    # itself before any limit; other sources fall through to normal handling.
+    acl is_edge_health path /.edge-health
+    http-request return status 200 content-type text/plain string ok if is_edge_health is_local
+    http-request return status 200 content-type text/plain string ok if is_edge_health is_bridge_gateway
 
     # --- Rate limit rules (applied in order, first match wins) ---
     # Thresholds are generous to accommodate media-heavy sites where a
@@ -271,15 +288,15 @@ frontend web
     # obvious automated abuse, not real users.
     #
     # Hard block: >5000 req/10s per IP (500 req/s — sustained flood)
-    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 5000 } !is_local !is_trusted_ip !is_whitelisted !is_health_check
+    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 5000 } !is_local !is_bridge_gateway !is_trusted_ip !is_whitelisted !is_health_check
     # Tarpit: >3000 req/10s per IP (300 req/s — aggressive bot/scraper)
-    http-request tarpit deny_status 429 if { sc_http_req_rate(0) gt 3000 } !is_local !is_trusted_ip !is_whitelisted !is_health_check
+    http-request tarpit deny_status 429 if { sc_http_req_rate(0) gt 3000 } !is_local !is_bridge_gateway !is_trusted_ip !is_whitelisted !is_health_check
     # Connection rate limit: >500 new connections per 10s per IP
-    http-request deny deny_status 429 if { sc_conn_rate(0) gt 500 } !is_local !is_trusted_ip !is_whitelisted !is_health_check
+    http-request deny deny_status 429 if { sc_conn_rate(0) gt 500 } !is_local !is_bridge_gateway !is_trusted_ip !is_whitelisted !is_health_check
     # Concurrent connection limit: >500 simultaneous connections per IP
-    http-request deny deny_status 429 if { sc_conn_cur(0) gt 500 } !is_local !is_trusted_ip !is_whitelisted !is_health_check
+    http-request deny deny_status 429 if { sc_conn_cur(0) gt 500 } !is_local !is_bridge_gateway !is_trusted_ip !is_whitelisted !is_health_check
     # High error rate: >100 errors in 30s (scanner/fuzzer behavior)
-    http-request tarpit deny_status 403 if { sc_http_err_rate(0) gt 100 } !is_local !is_trusted_ip !is_whitelisted !is_health_check
+    http-request tarpit deny_status 403 if { sc_http_err_rate(0) gt 100 } !is_local !is_bridge_gateway !is_trusted_ip !is_whitelisted !is_health_check
 
     # --- WordPress wp-login.php brute-force protection ---
     # The generic limits above are deliberately high (media-heavy sites), so a
@@ -290,7 +307,7 @@ frontend web
     # the login form, normal browsing, and the handful of POSTs a legit user
     # makes are unaffected; an offending IP can still browse, just not keep
     # hammering login. path_end also covers subdirectory WP installs. Honors the
-    # same whitelist (RFC1918 / trusted_ips.list / trusted_ips.map).
+    # same whitelist (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway).
     acl wp_login_path path_end /wp-login.php
     http-request track-sc1 var(txn.real_ip) table wp_bruteforce if METH_POST wp_login_path
     http-request tarpit deny_status 429 if METH_POST wp_login_path { sc_http_req_rate(1) gt 30 } !is_local !is_trusted_ip !is_whitelisted
@@ -342,7 +359,7 @@ frontend web
     # connections would exhaust HAProxy itself, so tying up the flooding IP's
     # connections is the cheaper and more effective response. path_end (not
     # path_beg) covers subdirectory WP installs, same reasoning as wp-login.
-    # Honors the same whitelist (RFC1918 / trusted_ips.list / trusted_ips.map)
+    # Honors the same whitelist (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway)
     # so health checks and trusted infrastructure are unaffected, and legit
     # clients under the threshold are never blocked outright.
     acl xmlrpc_path path_end /xmlrpc.php
@@ -507,7 +524,7 @@ frontend web
     # and load-styles.php / load-scripts.php, already allowed above.
     #
     # Honors the same whitelist as every other rule in this frontend
-    # (RFC1918 / trusted_ips.list / trusted_ips.map), and a per-site opt-out
+    # (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway), and a per-site opt-out
     # via /etc/haproxy/wpadmin_gate_exempt.list (operator-managed, seeded
     # empty by start-up.sh) for sites where a plugin legitimately serves
     # unauthenticated visitors from a /wp-admin/ URL outside this allowlist.
