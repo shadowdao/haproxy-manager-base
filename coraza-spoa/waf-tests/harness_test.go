@@ -1,0 +1,203 @@
+package waftests
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
+	"github.com/corazawaf/coraza/v3"
+	"github.com/jcchavezs/mergefs"
+	"github.com/jcchavezs/mergefs/io"
+)
+
+// The directive order mirrors coraza-spoa/config.yaml. The Go module versions
+// in go.mod are the ones the pinned coraza-spoa tag bundles (the same CRS pin
+// as catalog-extractor/go.mod).
+//
+//	profile "image":  the image exactly as shipped (SecRuleEngine DetectionOnly,
+//	                  the baked overrides.conf promotions).
+//	profile "enforce": the image plus WHP's enforce-mode promotion of the
+//	                  anomaly-score block (949110), which is what whp01 runs: any
+//	                  inbound score >= 5 blocks, on any URL.
+//	withExcl=false:   the same, WITHOUT app-exclusions.conf (the control: shows
+//	                  the false positive is real and that the exclusion is what
+//	                  removes it).
+//
+// optIn is the exact rule shape WHP is to render into pre-overrides.conf (loaded
+// before app-exclusions.conf) for each host that enabled the dolibarr profile.
+const optIn = `
+SecRule &REQUEST_HEADERS:Host "@eq 1" \
+    "id:990000900,phase:1,pass,nolog,t:none,chain"
+SecRule REQUEST_HEADERS:Host "@rx ^(?:crm\.example\.com|erp\.example\.org)(?::[0-9]{1,5})?$" \
+    "t:none,t:lowercase,setvar:tx.whp_app_dolibarr=1"
+`
+
+func directives(withExcl, enforce bool) string {
+	excl := ""
+	if withExcl {
+		excl = "Include " + abs("../app-exclusions.conf")
+	}
+	promo := ""
+	if enforce {
+		promo = `SecRuleUpdateActionById 949110 "ctl:ruleEngine=On"`
+	}
+	return fmt.Sprintf(`
+Include @coraza.conf-recommended
+SecRequestBodyLimit 131072
+SecRequestBodyInMemoryLimit 131072
+SecRequestBodyLimitAction ProcessPartial
+SecRequestBodyJsonDepthLimit 64
+Include @crs-setup.conf.example
+%s
+%s
+Include @owasp_crs/*.conf
+Include %s
+%s
+SecRuleEngine DetectionOnly
+SecAuditEngine Off
+`, optIn, excl, abs("../overrides.conf"), promo)
+}
+
+func abs(p string) string {
+	a, err := filepath.Abs(p)
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
+var (
+	wafMu sync.Mutex
+	wafs  = map[string]coraza.WAF{}
+)
+
+func getWAF(t *testing.T, withExcl, enforce bool) coraza.WAF {
+	t.Helper()
+	key := fmt.Sprint(withExcl, enforce)
+	wafMu.Lock()
+	defer wafMu.Unlock()
+	if w, ok := wafs[key]; ok {
+		return w
+	}
+	if _, err := os.Stat(abs("../overrides.conf")); err != nil {
+		t.Fatal(err)
+	}
+	w, err := coraza.NewWAF(coraza.NewWAFConfig().
+		WithDirectives(directives(withExcl, enforce)).
+		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
+	if err != nil {
+		t.Fatalf("WAF build failed: %v", err)
+	}
+	wafs[key] = w
+	return w
+}
+
+type req struct {
+	method  string
+	host    string
+	uri     string
+	cookie  string
+	ctype   string
+	body    string
+	headers map[string]string
+}
+
+type verdict struct {
+	blocked bool
+	rule    int
+	matched map[int]bool
+	// id -> "VAR:key" list for every match, for diagnostics
+	where map[int][]string
+}
+
+func (v verdict) ids() []int {
+	var o []int
+	for id := range v.matched {
+		o = append(o, id)
+	}
+	sort.Ints(o)
+	return o
+}
+
+func run(w coraza.WAF, r req) verdict {
+	tx := w.NewTransaction()
+	defer tx.Close()
+	tx.ProcessConnection("203.0.113.9", 4000, "10.0.0.1", 80)
+	m := r.method
+	if m == "" {
+		m = "POST"
+	}
+	tx.ProcessURI(r.uri, m, "HTTP/1.1")
+	h := r.host
+	if h == "" {
+		h = "crm.example.com"
+	}
+	if h != "-" {
+		tx.AddRequestHeader("host", h)
+	}
+	tx.AddRequestHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+	tx.AddRequestHeader("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	if r.cookie != "" {
+		tx.AddRequestHeader("cookie", r.cookie)
+	}
+	if r.ctype != "" {
+		tx.AddRequestHeader("content-type", r.ctype)
+	}
+	for k, v := range r.headers {
+		tx.AddRequestHeader(k, v)
+	}
+	tx.AddRequestHeader("x-whp-waf-body", "complete")
+	if m != "GET" {
+		tx.AddRequestHeader("content-length", fmt.Sprint(len(r.body)))
+	}
+	it := tx.ProcessRequestHeaders()
+	if it == nil {
+		if r.body != "" {
+			tx.WriteRequestBody([]byte(r.body))
+		}
+		it, _ = tx.ProcessRequestBody()
+	}
+	v := verdict{blocked: it != nil, matched: map[int]bool{}, where: map[int][]string{}}
+	if it != nil {
+		v.rule = it.RuleID
+	}
+	for _, mr := range tx.MatchedRules() {
+		id := mr.Rule().ID()
+		v.matched[id] = true
+		for _, md := range mr.MatchedDatas() {
+			v.where[id] = append(v.where[id], md.Variable().Name()+":"+md.Key())
+		}
+	}
+	return v
+}
+
+// form renders an application/x-www-form-urlencoded body with the args in
+// order.
+func form(kv ...string) string {
+	var p []string
+	for i := 0; i+1 < len(kv); i += 2 {
+		p = append(p, url.QueryEscape(kv[i])+"="+url.QueryEscape(kv[i+1]))
+	}
+	return strings.Join(p, "&")
+}
+
+// multipart renders a browser-style multipart body (boundary XB).
+func multipart(kv ...string) string {
+	var b strings.Builder
+	for i := 0; i+1 < len(kv); i += 2 {
+		b.WriteString("--XB\r\nContent-Disposition: form-data; name=\"" + kv[i] + "\"\r\n\r\n" + kv[i+1] + "\r\n")
+	}
+	b.WriteString("--XB--\r\n")
+	return b.String()
+}
+
+const (
+	urlenc = "application/x-www-form-urlencoded"
+	mpType = "multipart/form-data; boundary=XB"
+)
