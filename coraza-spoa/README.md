@@ -51,7 +51,8 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 | `config.yaml` | SPOA listener config + one named application `haproxy` |
 | `overrides.conf` | Day-one enforce list (`ctl:ruleEngine=On` for high-confidence rule IDs) |
 | `app-exclusions.conf` | Built-in, pass-only, target-scoped CRS exclusions for specific applications (Dolibarr editor fields), loaded before the CRS rules; ids 992900001-099 |
-| `waf-tests/` | Go tests (real Coraza + CRS) that pin `app-exclusions.conf`; run in the image build (`waftest` stage) |
+| `waf-tests/` | Go tests (real Coraza + CRS) that pin `app-exclusions.conf` and the multipart rules in `overrides.conf`; run in the image build (`waftest` stage). `waf-tests/php-parity/run.sh` (Docker, not in the build) checks them against real PHP 8.3/8.5 |
+| `mpguard/` | Raw-body multipart pre-check compiled into the coraza-spoa binary (copied in as `internal/whpmpguard`, wrapping Coraza's multipart body processor); feeds deny rules 209646-209649. Unit tests run in the `waftest` stage |
 | `README.md` | This file |
 
 ## Audit log
@@ -110,3 +111,33 @@ shows both. Nothing flattens or drops them.
 
 Local rehearsal (no real registry is touched): `scripts/e2e-coraza-multiarch.sh`
 (usage in its header).
+
+## Multipart raw-body pre-check (mpguard, rules 209646-209649)
+
+Coraza parses multipart with Go's `mime/multipart`; PHP's rfc1867 parser splits
+the same bytes differently in places no SecLang variable can show. `mpguard`
+reads the raw body in front of Coraza's multipart processor (the processor
+still gets every byte) and sets a TX variable that a deny rule in
+`overrides.conf` acts on:
+
+| Rule | Shape | Why |
+|---|---|---|
+| 209646 | non-whitespace after the closing `--B--` | Go stops there, PHP parses any `--B` line after it as a new part |
+| 209647 | a line starting with `--B` that is not exactly `--B` CRLF after a CRLF (bare LF before/after it, padding, trailing bytes), or a delimiter right after a part's header block | PHP splits at any `\n--B`, Go only at `\r\n--B` CRLF: a field hidden inside a file part |
+| 209648 | `Content-Transfer-Encoding` other than 7bit/8bit/binary | Go decodes quoted-printable before the rules see it, PHP does not |
+| 209649 | no closing delimiter in a body the edge stamped `complete` | Go drops the unterminated last part at EOF, PHP keeps it |
+
+Truncated bodies (`X-WHP-WAF-Body: partial`, the edge's 16 KB cut, or no
+stamp from an older edge) never trip 209649, and mpguard judges a line only
+once its LF is inside the window, so a cut never causes a deny; shapes before
+the cut still do. Same engine range and `ctl:ruleEngine=On` convention as
+209610-209640 (break-glass 991000001 removes them; WHP keeps them in customer
+emergency mode).
+
+Proof against real PHP: `cd coraza-spoa/waf-tests && php-parity/run.sh`
+starts `php:8.3-cli` and `php:8.5-cli` and asserts (1) every bypass shape
+really hides a value from Coraza in PHP and is denied, (2) for every body the
+WAF lets through, including tens of thousands of random bodies built from the
+tokens both parsers split on (`PARITY_N`, `PARITY_SEED`), every `$_POST` value
+and `$_FILES` name PHP produced was one Coraza inspected. Run it after
+touching `mpguard/` or the multipart rules, or bumping Coraza.

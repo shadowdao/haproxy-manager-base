@@ -249,7 +249,10 @@ func TestNotDolibarr(t *testing.T) {
 	// still inspected only for the rest; the request must not become blockable
 	// or passable differently from the rules above, it just must not panic.
 	// (a truncated body must not have the exclusion applied to an arg it cut)
-	if v := with(sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: multipart("token", tok, "signature", sigTable)[:200]})); applied(v) && v.blocked {
+	// Stamped partial, as the edge does for a cut body (a COMPLETE body without
+	// its closing boundary is denied by 209649).
+	if v := with(sess(req{uri: "/user/card.php?id=7", ctype: mpType, body: multipart("token", tok, "signature", sigTable)[:200],
+		headers: map[string]string{"X-WHP-WAF-Body": "partial"}})); applied(v) && v.blocked {
 		t.Errorf("truncated body: applied yet blocked: %v", v.ids())
 	}
 	// A non-POST method on the exact page.
