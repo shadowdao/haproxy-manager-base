@@ -83,7 +83,7 @@ ARG PKG_CACHE=
 COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
 COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/
 WORKDIR /src
-COPY app-exclusions.conf overrides.conf ./
+COPY config.yaml pre-overrides.conf app-exclusions.conf overrides.conf local-overrides.conf ./
 COPY waf-tests/ ./waf-tests/
 RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && cd waf-tests \
