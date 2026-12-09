@@ -1,0 +1,317 @@
+package waftests
+
+import (
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// 209630-209640 (overrides.conf): multipart shapes Coraza (Go mime/multipart)
+// and PHP's rfc1867 parser read differently are denied in every mode; the
+// shapes real clients send pass.
+
+const (
+	rcePayload  = ";cat /etc/passwd;"                       // 932xxx, promoted in the image itself
+	xssPayload  = `<script>alert(document.cookie)</script>` // 941xxx, blocks via 949110 (enforce)
+	sqliPayload = "1' UNION SELECT user_pass FROM wp_users-- -"
+)
+
+func mpPart(hdr, val string) string { return "--XB\r\n" + hdr + "\r\n\r\n" + val + "\r\n" }
+
+func mpBody(parts ...string) string { return strings.Join(parts, "") + "--XB--\r\n" }
+
+func mpReq(host, uri, ctype string, parts ...string) req {
+	return req{host: host, uri: uri, ctype: ctype, body: mpBody(parts...)}
+}
+
+func isDifferentialRule(id int) bool { return id >= 209630 && id <= 209640 }
+
+// The deny rules of the set (209630 and 209635-209637 are pass-only counters).
+func isDifferentialDeny(id int) bool {
+	return isDifferentialRule(id) && id != 209630 && (id < 209635 || id > 209637)
+}
+
+// Filenames CRS 920120 ("multipart/form-data bypass": ' ; = " in a FILES name)
+// already scores; WHP's enforce profile blocks those on 949110 with or without
+// this change. For them only the absence of a differential deny is asserted.
+var crs920120Filename = map[string]bool{
+	"browser: %22-escaped quote in filename":                true,
+	"Go multipart.Writer / curl: escaped quote in filename": true,
+	"browser: apostrophe and semicolon in filename":         true,
+}
+
+// both profiles: the image as shipped (detect-only + promotions) and WHP enforce.
+func profiles(t *testing.T) map[string]func(req) verdict {
+	img := getWAF(t, true, false)
+	enf := getWAF(t, true, true)
+	return map[string]func(req) verdict{
+		"image":   func(r req) verdict { return run(img, r) },
+		"enforce": func(r req) verdict { return run(enf, r) },
+	}
+}
+
+// The hole, measured: without 209630-640 the filename* part is a FILE to
+// Coraza, so the RCE payload in it is not inspected (PHP reads it as a field).
+func TestFilenameStarIsTheBypass(t *testing.T) {
+	w := getWAF(t, true, false)
+	plain := run(w, mpReq("www.example.com", "/contact.php", mpType,
+		mpPart(`Content-Disposition: form-data; name="msg"`, rcePayload)))
+	// A promoted 932xxx rule flips the engine On; 949110 then does the deny.
+	hit932 := false
+	for id := range plain.matched {
+		hit932 = hit932 || (id >= 932100 && id <= 932999)
+	}
+	if !plain.blocked || !hit932 {
+		t.Fatalf("control: plain field with RCE payload should be denied via 932xxx, got blocked=%v rule %d matched %v", plain.blocked, plain.rule, plain.ids())
+	}
+	star := run(w, mpReq("www.example.com", "/contact.php", mpType,
+		mpPart(`Content-Disposition: form-data; name="msg"; filename*=UTF-8''x.txt`, rcePayload)))
+	for id := range star.matched {
+		if id >= 932100 && id <= 932999 {
+			t.Errorf("filename* part: 932xxx (%d) inspected the value; the premise of this test is gone", id)
+		}
+	}
+	if !star.blocked || !isDifferentialRule(star.rule) {
+		t.Errorf("filename* part: want a 2096xx differential deny, got blocked=%v rule %d matched %v", star.blocked, star.rule, star.ids())
+	}
+}
+
+func TestDifferentialShapesDenied(t *testing.T) {
+	cd := `Content-Disposition: form-data; name="msg"`
+	cases := map[string]req{}
+	for pname, payload := range map[string]string{"benign": "hello world", "rce": rcePayload, "xss": xssPayload, "sqli": sqliPayload} {
+		add := func(name string, r req) { cases[pname+": "+name] = r }
+		p := func(hdr string) req {
+			return mpReq("www.example.com", "/wp-admin/admin-ajax.php", mpType,
+				mpPart(`Content-Disposition: form-data; name="action"`, "save"), mpPart(hdr, payload))
+		}
+		add("filename*", p(cd+`; filename*=UTF-8''x.txt`))
+		add("filename* uppercase", p(cd+`; FILENAME*=utf-8''x.txt`))
+		add("filename* quoted", p(cd+`; filename*="UTF-8''x.txt"`))
+		add("filename*0", p(cd+`; filename*0="x"; filename*1=".txt"`))
+		add("filename*0*", p(cd+`; filename*0*=UTF-8''x.txt`))
+		add("filename* with space", p(cd+`; filename* =UTF-8''x.txt`))
+		add("name*", p(`Content-Disposition: form-data; name*=UTF-8''msg`))
+		add("name* beside name", p(cd+`; name*=UTF-8''other`))
+		add("name*0", p(`Content-Disposition: form-data; name*0="m"; name*1="sg"`))
+		add("repeated name", p(cd+`; name="other"`))
+		add("repeated filename", p(cd+`; filename="a.txt"; filename="b.txt"`))
+		add("repeated name, case", p(cd+`; NAME="other"`))
+		add("space before =", p(cd+`; filename ="x.txt"`))
+		add("tab before =", p(cd+";\tfilename\t=\"x.txt\""))
+		add("space before ;", p(cd+` ; filename="x.txt"`))
+		add("single-quote span", p(`Content-Disposition: form-data; name='; filename="x.txt"; z='`))
+		add("single-quoted filename", p(cd+`; filename='x.txt'`))
+		add("backslash in quoted", p(`Content-Disposition: form-data; name="m\\"; filename="x.txt"; z="\\"`))
+		add("escaped backslash", p(`Content-Disposition: form-data; name="a\\"; filename="x.txt"`))
+		add("lone backslash", p(cd+`; filename="a\b.txt"`))
+		add("duplicate unrelated param", p(cd+`; filename="x.php"; foo="a"; foo="b"`))
+		add("extra param", p(cd+`; filename="x.txt"; size=10`))
+		add("filename before name", p(`Content-Disposition: form-data; filename="x.txt"; name="msg"`))
+		add("filename only", p(`Content-Disposition: form-data; filename="x.txt"`))
+		add("not form-data", p(`Content-Disposition: attachment; name="msg"; filename="x.txt"`))
+		add("no params value", p(`Content-Disposition: form-data; filename`))
+		add("empty unquoted filename", p(cd+`; filename=`))
+		add("two Content-Disposition", p(`Content-Disposition: form-data; name="other"`+"\r\n"+cd+`; filename="x.txt"`))
+		add("no Content-Disposition", p("Content-Type: text/plain"))
+		add("lowercase header name, filename*", p(`content-disposition: form-data; name="msg"; filename*=UTF-8''x.txt`))
+		add("folded filename*", p(cd+";\r\n filename*=UTF-8''x.txt"))
+		// Request Content-Type shapes.
+		body := mpBody(mpPart(cd, payload))
+		for _, ct := range []string{
+			"multipart/form-data; xboundary=YY; boundary=XB",
+			"multipart/form-data; boundary=XB; boundary=YY",
+			"multipart/form-data; boundary*=UTF-8''XB",
+			"multipart/form-data; charset=\"boundary=YY\"; boundary=XB",
+			"multipart/form-data; BOUNDARY=XB",
+			"multipart/form-data ; boundary=XB",
+			"multipart/form-data, boundary=XB",
+			"multipart/form-data; charset=utf-8; boundary=XB; charset=iso-8859-1",
+			"multipart/form-data; charset=utf-8; boundary=XB; charset=utf-8",
+			"multipart/form-data; boundary=\"X\\B\"",
+			"multipart/form-data; boundary=",
+			"multipart/form-data",
+		} {
+			add("Content-Type "+ct, req{host: "www.example.com", uri: "/x.php", ctype: ct, body: body})
+		}
+		add("two Content-Type headers", req{host: "www.example.com", uri: "/x.php", ctype: mpType, body: body,
+			headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}})
+		// Body Go cannot parse (header line without a colon), complete body.
+		add("strict error", req{host: "www.example.com", uri: "/x.php", ctype: mpType,
+			body: "--XB\r\n" + cd + "\r\nbroken header line\r\n\r\n" + payload + "\r\n--XB--\r\n"})
+	}
+	for pname, run := range profiles(t) {
+		for name, r := range cases {
+			v := run(r)
+			if !v.blocked {
+				t.Errorf("[%s] %s: NOT blocked, matched %v", pname, name, v.ids())
+				continue
+			}
+			// In the image profile (nothing else blocks XSS/SQLi or a benign value)
+			// the shape itself must be denied by the new rules. In enforce, 949110
+			// (CRS, earlier in file order) may deny first, e.g. CRS 920120/920420
+			// already score some of these shapes; any block is fine there.
+			mustBeDiff := pname == "image" && !strings.HasPrefix(name, "rce")
+			if mustBeDiff && !isDifferentialDeny(v.rule) {
+				t.Errorf("[%s] %s: blocked by %d, want a 209630-209640 deny", pname, name, v.rule)
+			}
+		}
+	}
+}
+
+// A body the edge stamped partial (cut by its 16 KB buffer) may end inside a
+// part; 209640 must not fire on a parse error there, only on a complete body.
+func TestStrictErrorOnlyOnCompleteBody(t *testing.T) {
+	for pname, run := range profiles(t) {
+		r := mpReq("www.example.com", "/wp-admin/async-upload.php", mpType,
+			mpPart(`Content-Disposition: form-data; name="name"`, "photo.jpg"))
+		// A second part whose header block Go cannot read (NextPart errors, the
+		// same thing a cut inside a header line can produce).
+		r.body = strings.TrimSuffix(r.body, "--XB--\r\n") + "--XB\r\nContent-Disposition: form-data; name=\"x\"\r\nbroken header line\r\n\r\nv\r\n--XB--\r\n"
+		r.headers = map[string]string{"X-WHP-WAF-Body": "partial"}
+		v := run(r)
+		if v.matched[209640] {
+			t.Errorf("[%s] truncated body: 209640 fired", pname)
+		}
+		if v.blocked && isDifferentialRule(v.rule) {
+			t.Errorf("[%s] truncated body: blocked by %d", pname, v.rule)
+		}
+		// Non-vacuous: the same bytes stamped complete are a strict error.
+		r.headers = nil
+		if v := run(r); !v.matched[209640] || !v.blocked {
+			t.Errorf("[%s] same body stamped complete: 209640 did not deny (blocked=%v rule %d)", pname, v.blocked, v.rule)
+		}
+	}
+}
+
+func TestLegitMultipartPasses(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+	cd := func(n string) string { return `Content-Disposition: form-data; name="` + n + `"` }
+	file := func(n, fn, ct, content string) string {
+		return mpPart(cd(n)+`; filename="`+fn+`"`+"\r\nContent-Type: "+ct, content)
+	}
+	wk := "multipart/form-data; boundary=XB"
+	cases := map[string]req{
+		"browser: file + fields": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("title"), "Holiday photos"), mpPart(cd("tags[]"), "beach"), mpPart(cd("tags[]"), "sun"),
+			file("photo", "IMG_0001.png", "image/png", png)),
+		"browser: UTF-8 filename": mpReq("www.example.com", "/upload.php", wk,
+			file("doc", "Résumé – José CV 履歴書 (final).pdf", "application/pdf", "%PDF-1.4 hello")),
+		"browser: %22-escaped quote in filename": mpReq("www.example.com", "/upload.php", wk,
+			file("doc", "say %22hi%22.txt", "text/plain", "hello")),
+		"Go multipart.Writer / curl: escaped quote in filename": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("doc")+`; filename="say \"hi\".txt"`+"\r\nContent-Type: text/plain", "hello")),
+		"browser: apostrophe and semicolon in filename": mpReq("www.example.com", "/upload.php", wk,
+			file("doc", "John's notes; v2 = final.txt", "text/plain", "hello")),
+		"browser: empty file input": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("title"), "x"), file("photo", "", "application/octet-stream", "")),
+		"browser: no fields at all besides file": mpReq("www.example.com", "/upload.php", wk,
+			file("f", "a.bin", "application/octet-stream", "\x00\x01\x02")),
+		"webkit boundary": {host: "www.example.com", uri: "/upload.php",
+			ctype: "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+			body:  "------WebKitFormBoundary7MA4YWxkTrZu0gW\r\n" + cd("q") + "\r\n\r\nhello\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW--\r\n"},
+		"quoted boundary (.NET style, no filename*)": {host: "www.example.com", uri: "/upload.php",
+			ctype: `multipart/form-data; boundary="0f7a1c2e-1b2c-4d5e-8f90-123456789abc"`,
+			body:  "--0f7a1c2e-1b2c-4d5e-8f90-123456789abc\r\nContent-Disposition: form-data; name=file; filename=report.csv\r\nContent-Type: text/csv\r\n\r\na,b\r\n1,2\r\n--0f7a1c2e-1b2c-4d5e-8f90-123456789abc--\r\n"},
+		"charset after boundary": {host: "www.example.com", uri: "/upload.php",
+			ctype: "multipart/form-data; boundary=XB; charset=UTF-8", body: mpBody(mpPart(cd("q"), "hello"))},
+		"charset before boundary": {host: "www.example.com", uri: "/upload.php",
+			ctype: "multipart/form-data; charset=utf-8; boundary=XB", body: mpBody(mpPart(cd("q"), "hello"))},
+		"no space after ;": {host: "www.example.com", uri: "/upload.php",
+			ctype: "multipart/form-data;boundary=XB", body: mpBody(mpPart(`Content-Disposition: form-data;name="q"`, "hello"))},
+		"part Content-Type with charset": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("q")+"\r\nContent-Type: text/plain; charset=UTF-8", "hello")),
+		"WordPress media upload (plupload)": mpReq("www.example.com", "/wp-admin/async-upload.php", wk,
+			mpPart(cd("name"), "IMG_0001.png"), mpPart(cd("action"), "upload-attachment"),
+			mpPart(cd("_wpnonce"), "3f2a1b9c8d"), mpPart(cd("post_id"), "0"),
+			file("async-upload", "IMG_0001.png", "image/png", png)),
+		"WordPress REST media upload (curl)": mpReq("www.example.com", "/wp-json/wp/v2/media", wk,
+			file("file", "brochure.pdf", "application/pdf", "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")),
+		"Contact Form 7 submit with attachment": mpReq("www.example.com", "/wp-json/contact-form-7/v1/contact-forms/123/feedback", wk,
+			mpPart(cd("_wpcf7"), "123"), mpPart(cd("_wpcf7_version"), "6.0.1"), mpPart(cd("_wpcf7_locale"), "en_US"),
+			mpPart(cd("_wpcf7_unit_tag"), "wpcf7-f123-p45-o1"), mpPart(cd("_wpcf7_container_post"), "45"),
+			mpPart(cd("_wpcf7_posted_data_hash"), ""), mpPart(cd("your-name"), "Jane Doe"),
+			mpPart(cd("your-email"), "jane@example.com"), mpPart(cd("your-subject"), "Quote request"),
+			mpPart(cd("your-message"), "Hi, could you send me a quote for 20 units?\r\nThanks, Jane"),
+			file("your-file", "plan.pdf", "application/pdf", "%PDF-1.4 plan")),
+		"Gravity Forms style nested names": mpReq("www.example.com", "/", wk,
+			mpPart(cd("input_1.3"), "Jane"), mpPart(cd("input_3[]"), "a"), mpPart(cd("is_submit_1"), "1"),
+			mpPart(cd("gform_unique_id"), ""), file("input_5", "cv.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "PK\x03\x04")),
+		"trailing semicolon": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(cd("q")+";", "hello")),
+		"uppercase Form-Data": mpReq("www.example.com", "/upload.php", wk,
+			mpPart(`Content-Disposition: Form-Data; name="q"`, "hello")),
+		"same file twice": mpReq("www.example.com", "/upload.php", wk,
+			file("files[]", "a.txt", "text/plain", "a"), file("files[]", "b.txt", "text/plain", "b")),
+	}
+	for pname, run := range profiles(t) {
+		for name, r := range cases {
+			v := run(r)
+			if v.blocked && !(pname == "enforce" && crs920120Filename[name] && v.rule == 949110 && v.matched[920120]) {
+				t.Errorf("[%s] %s: blocked by %d, matched %v where %v", pname, name, v.rule, v.ids(), v.where)
+			}
+			for id := range v.matched {
+				if isDifferentialDeny(id) {
+					t.Errorf("[%s] %s: differential rule %d matched", pname, name, id)
+				}
+			}
+		}
+	}
+}
+
+// overrides.conf invariants for 209630-209640: inside the engine range
+// (break-glass 991000001 removes 200000-209999), every deny flips the engine
+// itself, and never on a chain starter.
+func TestDifferentialRuleInvariants(t *testing.T) {
+	b, err := os.ReadFile(abs("../overrides.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := regexp.MustCompile(`(?m)^\s*#.*$`).ReplaceAllString(string(b), "")
+	txt = strings.ReplaceAll(txt, "\\\n", " ")
+	// Split into rules (a SecRule line plus any chained links).
+	lines := regexp.MustCompile(`(?m)^SecRule`).Split(txt, -1)
+	var rules [][]string
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if len(rules) > 0 && strings.Contains(rules[len(rules)-1][len(rules[len(rules)-1])-1], ",chain") && !strings.Contains(l, "id:") {
+			rules[len(rules)-1] = append(rules[len(rules)-1], l)
+			continue
+		}
+		rules = append(rules, []string{l})
+	}
+	idRx := regexp.MustCompile(`id:(\d+)`)
+	seen := map[int]bool{}
+	for _, r := range rules {
+		m := idRx.FindStringSubmatch(r[0])
+		if m == nil {
+			continue
+		}
+		id, _ := strconv.Atoi(m[1])
+		if id < 209630 || id > 209640 {
+			continue
+		}
+		seen[id] = true
+		deny := strings.Contains(r[0], ",deny,")
+		for i, link := range r {
+			if strings.Contains(link, "ctl:ruleEngine=On") && (i != len(r)-1 || (len(r) > 1 && i == 0)) {
+				t.Errorf("%d: ctl:ruleEngine=On on link %d of %d (must be the last link)", id, i, len(r))
+			}
+		}
+		if deny && !strings.Contains(r[len(r)-1], "ctl:ruleEngine=On") {
+			t.Errorf("%d: deny without ctl:ruleEngine=On on its last link (would not deny in detect mode)", id)
+		}
+		if !deny && strings.Contains(strings.Join(r, " "), "ctl:") {
+			t.Errorf("%d: pass rule carries a ctl", id)
+		}
+	}
+	for id := 209630; id <= 209640; id++ {
+		if !seen[id] {
+			t.Errorf("rule %d missing", id)
+		}
+	}
+}
