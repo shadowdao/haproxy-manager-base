@@ -62,6 +62,9 @@ RUN git clone --depth 1 --branch "${CORAZA_SPOA_VERSION}" \
     && printf 'package main\n\nimport _ "github.com/corazawaf/coraza-spoa/internal/whpmpguard"\n' > whp_mpguard.go \
     && eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && go mod download \
+    && want="$(grep -oE 'github.com/corazawaf/coraza/v3 v[^ ]+' /whp/mpguard/go.mod | awk '{print $2}' | head -n1)" \
+    && got="$(go list -m -f '{{.Version}}' github.com/corazawaf/coraza/v3)" \
+    && { [ -n "$want" ] && [ "$want" = "$got" ] || { echo "mpguard is pinned to Coraza $want but coraza-spoa ${CORAZA_SPOA_VERSION} builds $got: mpguard links into Coraza internals (go:linkname, reflection); bump mpguard/go.mod (and waf-tests) and re-run waf-tests" >&2; exit 1; }; } \
     && CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" go build -trimpath -ldflags='-s -w' -o /out/coraza-spoa . \
     && grep -q whp_mp_unterminated /out/coraza-spoa \
     && /usr/local/sbin/pkg-cache-repos.sh restore

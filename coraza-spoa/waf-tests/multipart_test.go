@@ -1,6 +1,7 @@
 package waftests
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"strconv"
@@ -298,21 +299,36 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 			continue
 		}
 		seen[id] = true
-		// The gated denies use whpmpdeny (deny + engine On only with
-		// CORAZA_MULTIPART_STRICT=1, nothing in log mode), never a plain
-		// deny or a ctl of their own: a ctl:ruleEngine=On would force the
-		// engine on in log mode too.
+		// Gated denies: whpmpdeny on the starter (and nowhere else),
+		// whpmpengine on the last link only (where ctl:ruleEngine=On was;
+		// an unchained rule has it at the end of its actions), never a plain
+		// deny, another disruptive action or a ctl. Counters carry none.
 		all := strings.Join(r, " ")
-		if strings.Contains(r[0], ",deny,") {
-			t.Errorf("%d: plain deny; the gated rules must use whpmpdeny", id)
-		}
-		if strings.Contains(all, "ctl:") {
-			t.Errorf("%d: carries a ctl; whpmpdeny does the engine switch itself", id)
-		}
-		for i, link := range r[1:] {
-			if strings.Contains(link, "whpmpdeny") {
-				t.Errorf("%d: whpmpdeny on chain link %d (must be on the starter)", id, i+1)
+		counter := id == 209630 || (id >= 209635 && id <= 209637)
+		for _, bad := range []string{",deny,", "ctl:", ",block,", ",drop,", ",redirect", ",allow"} {
+			if strings.Contains(all, bad) {
+				t.Errorf("%d: carries %q", id, strings.Trim(bad, ","))
 			}
+		}
+		if counter {
+			if strings.Contains(all, "whpmp") {
+				t.Errorf("%d: counter carries a whpmp action", id)
+			}
+			continue
+		}
+		if !strings.Contains(r[0], "whpmpdeny,") {
+			t.Errorf("%d: starter lacks whpmpdeny", id)
+		}
+		for i, link := range r {
+			if i > 0 && strings.Contains(link, "whpmpdeny") {
+				t.Errorf("%d: whpmpdeny on chain link %d (must be on the starter)", id, i)
+			}
+			if strings.Contains(link, "whpmpengine") != (i == len(r)-1) {
+				t.Errorf("%d: whpmpengine on link %d of %d (must be on the last link only)", id, i, len(r))
+			}
+		}
+		if len(r) == 1 && !regexp.MustCompile(`whpmpengine"\s*$`).MatchString(strings.TrimSpace(r[0])) {
+			t.Errorf("%d: unchained rule must end with whpmpengine (after every other action)", id)
 		}
 	}
 	for id := 209630; id <= 209649; id++ {
@@ -461,5 +477,51 @@ func TestMultipartStrictLogMode(t *testing.T) {
 	}
 	if v := run(buildWAFWithStrict(t, "1", false), x); !v.blocked || v.rule != 209633 {
 		t.Errorf("1/image XSS: blocked=%v by %d, want 209633", v.blocked, v.rule)
+	}
+}
+
+// CORAZA_MULTIPART_STRICT=1 is the pre-log-mode behaviour exactly: 403, action
+// deny, the rule's own id, in DetectionOnly and under SecRuleEngine On; and a
+// per-rule demotion (WHP's "detect" state, SecRuleUpdateActionById <id>
+// "ctl:ruleEngine=DetectionOnly", appended after whpmpengine) still wins on
+// the unchained raw-body rules, as it did over ctl:ruleEngine=On.
+func TestMultipartStrictDenyMode(t *testing.T) {
+	raw := rawBypasses("hello world")
+	for _, p := range []struct {
+		label string
+		w     coraza.WAF
+	}{
+		{"1/image", buildWAFWithStrict(t, "1", false)},
+		{"1/engine-on", buildWAFWithStrictEngine(t, "1", "On")},
+	} {
+		own := 0
+		for name, c := range raw {
+			r := req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: c.body,
+				headers: map[string]string{"X-WHP-WAF-Body": "complete"}}
+			v := run(p.w, r)
+			if !v.blocked {
+				t.Errorf("%s %s: not blocked, matched %v", p.label, name, v.ids())
+				continue
+			}
+			if isDifferentialRule(v.rule) {
+				if v.status != 403 || v.action != "deny" {
+					t.Errorf("%s %s: interruption %d/%s/%q, want 403 deny", p.label, name, v.rule, fmt.Sprint(v.status), v.action)
+				}
+				if v.rule == c.rule {
+					own++
+				}
+			}
+		}
+		if own < len(raw)/2 {
+			t.Errorf("%s: only %d of %d shapes denied by their own rule", p.label, own, len(raw))
+		}
+	}
+	demoted := buildWAFWithStrictDirectives(t, "1", false,
+		directives(true, false)+"\nSecRuleUpdateActionById 209646 \"ctl:ruleEngine=DetectionOnly\"\n")
+	b := raw["part after close"].body
+	v := run(demoted, req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: b,
+		headers: map[string]string{"X-WHP-WAF-Body": "complete"}})
+	if v.blocked || !v.matched[209646] {
+		t.Errorf("209646 demoted to DetectionOnly: blocked=%v by %d, matched=%v; want logged only", v.blocked, v.rule, v.matched[209646])
 	}
 }

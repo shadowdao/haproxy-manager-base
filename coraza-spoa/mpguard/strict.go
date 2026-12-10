@@ -66,43 +66,32 @@ type strictOp struct{ on bool }
 
 func (s strictOp) Evaluate(plugintypes.TransactionState, string) bool { return s.on }
 
-// whpmpdeny is the disruptive action of the gated rules, in place of
-// `deny` + `ctl:ruleEngine=On`. In deny mode it does exactly that pair (the
-// engine is switched On for the transaction, then the request is denied with
-// the rule's status, 403 by default). In any other mode it never blocks and
-// never changes the engine: the rule stays a logged match. So that the match
-// reaches the audit log (SecAuditEngine RelevantOnly writes a transaction only
-// when its status, or its would-be status in DetectionOnly, is relevant), in
-// log mode under DetectionOnly it records the would-be 403 the way Coraza's
-// own deny does there (a detection-only interruption: nothing is blocked, the
-// audit record has is_interrupted false). Under SecRuleEngine On, log mode
-// does not touch the transaction at all, so such a hit is audited only if
-// something else made the request relevant. Being disruptive, Coraza runs it
-// only once the whole chain matched.
-type mpDeny struct {
-	ctl, deny plugintypes.Action // deny mode: ctl ruleEngine=On + deny
-	logDeny   plugintypes.Action // log mode: deny, used only under DetectionOnly
-}
+// The gated rules carry two actions in place of `deny` + `ctl:ruleEngine=On`:
+//
+//	whpmpengine  non-disruptive, exactly where the ctl:ruleEngine=On was (the
+//	             last chain link, or the end of an unchained rule's actions),
+//	             so a later appended action such as WHP's per-rule
+//	             `SecRuleUpdateActionById <id> "ctl:ruleEngine=DetectionOnly"`
+//	             still runs after it, as before. Deny mode: that ctl. Any
+//	             other mode: nothing.
+//	whpmpdeny    the disruptive action. Deny mode: Coraza's own deny (the
+//	             rule's status, 403 by default). Log mode under DetectionOnly:
+//	             the same deny, which there only records a would-be 403 (a
+//	             detection-only interruption: nothing is blocked, the audit
+//	             record has is_interrupted false) so SecAuditEngine
+//	             RelevantOnly writes the hit. Log mode under SecRuleEngine On:
+//	             nothing, so such a hit is audited only if something else made
+//	             the request relevant. Off: nothing.
+//
+// Neither ever blocks or changes the engine unless the env is 1. Coraza runs a
+// disruptive action only once the whole chain matched.
+type mpEngine struct{ ctl plugintypes.Action }
 
-//go:linkname getAction github.com/corazawaf/coraza/v3/internal/actions.Get
-func getAction(name string) (plugintypes.Action, error)
-
-func (a *mpDeny) Init(r plugintypes.RuleMetadata, data string) error {
+func (a *mpEngine) Init(r plugintypes.RuleMetadata, data string) error {
 	if data != "" {
-		return errors.New("whpmpdeny: takes no argument")
+		return errors.New("whpmpengine: takes no argument")
 	}
-	switch CurrentStrict() {
-	case StrictLog:
-		deny, err := getAction("deny")
-		if err != nil {
-			return err
-		}
-		if err := deny.Init(r, ""); err != nil {
-			return err
-		}
-		a.logDeny = deny
-		return nil
-	case StrictOff:
+	if CurrentStrict() != StrictDeny {
 		return nil
 	}
 	ctl, err := getAction("ctl")
@@ -112,6 +101,34 @@ func (a *mpDeny) Init(r plugintypes.RuleMetadata, data string) error {
 	if err := ctl.Init(r, "ruleEngine=On"); err != nil {
 		return err
 	}
+	a.ctl = ctl
+	return nil
+}
+
+func (a *mpEngine) Evaluate(r plugintypes.RuleMetadata, tx plugintypes.TransactionState) {
+	if a.ctl != nil {
+		a.ctl.Evaluate(r, tx)
+	}
+}
+
+func (a *mpEngine) Type() plugintypes.ActionType { return plugintypes.ActionTypeNondisruptive }
+
+type mpDeny struct {
+	deny    plugintypes.Action
+	logOnly bool // log mode: deny only under DetectionOnly
+}
+
+//go:linkname getAction github.com/corazawaf/coraza/v3/internal/actions.Get
+func getAction(name string) (plugintypes.Action, error)
+
+func (a *mpDeny) Init(r plugintypes.RuleMetadata, data string) error {
+	if data != "" {
+		return errors.New("whpmpdeny: takes no argument")
+	}
+	m := CurrentStrict()
+	if m == StrictOff {
+		return nil
+	}
 	deny, err := getAction("deny")
 	if err != nil {
 		return err
@@ -119,18 +136,15 @@ func (a *mpDeny) Init(r plugintypes.RuleMetadata, data string) error {
 	if err := deny.Init(r, ""); err != nil {
 		return err
 	}
-	a.ctl, a.deny = ctl, deny
+	a.deny, a.logOnly = deny, m == StrictLog
 	return nil
 }
 
 func (a *mpDeny) Evaluate(r plugintypes.RuleMetadata, tx plugintypes.TransactionState) {
-	switch {
-	case a.deny != nil:
-		a.ctl.Evaluate(r, tx)
-		a.deny.Evaluate(r, tx)
-	case a.logDeny != nil && engineIs(tx, types.RuleEngineDetectionOnly):
-		a.logDeny.Evaluate(r, tx)
+	if a.deny == nil || (a.logOnly && !engineIs(tx, types.RuleEngineDetectionOnly)) {
+		return
 	}
+	a.deny.Evaluate(r, tx)
 }
 
 // engineIs reads the transaction's current engine mode. Coraza exposes it only
@@ -162,4 +176,5 @@ func init() {
 		return strictOp{on: CurrentStrict().String() == want}, nil
 	})
 	plugins.RegisterAction("whpmpdeny", func() plugintypes.Action { return &mpDeny{} })
+	plugins.RegisterAction("whpmpengine", func() plugintypes.Action { return &mpEngine{} })
 }

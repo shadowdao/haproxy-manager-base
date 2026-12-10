@@ -176,6 +176,8 @@ type req struct {
 type verdict struct {
 	blocked bool
 	rule    int
+	status  int    // interruption status (0 when not blocked)
+	action  string // interruption action
 	matched map[int]bool
 	// id -> "VAR:key" list for every match, for diagnostics
 	where map[int][]string
@@ -232,7 +234,7 @@ func run(w coraza.WAF, r req) verdict {
 	}
 	v := verdict{blocked: it != nil, matched: map[int]bool{}, where: map[int][]string{}}
 	if it != nil {
-		v.rule = it.RuleID
+		v.rule, v.status, v.action = it.RuleID, it.Status, it.Action
 	}
 	for _, mr := range tx.MatchedRules() {
 		id := mr.Rule().ID()

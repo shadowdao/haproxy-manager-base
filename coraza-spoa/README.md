@@ -122,10 +122,11 @@ and 209646-209649 fed by mpguard below) are controlled by the container env
 |---|---|
 | unset, `0`, anything else | **off** (image default): rule 992909630 removes them per transaction in phase 1; a standalone deployment keeps the pre-2026.11.12 behaviour |
 | `log` (any case) | **log only**: they match and are written to the audit log with their own ids, and never deny or switch the engine on, whatever `SecRuleEngine` says. Under `DetectionOnly` each hit is recorded the way Coraza's own `deny` is there (a would-be 403, `is_interrupted: false`), so `SecAuditEngine RelevantOnly` writes it. Under `SecRuleEngine On` a hit is audited only if something else made the request relevant |
-| `1` / `true` / `yes` / `on` | **deny**: 403 in every engine mode, DetectionOnly included |
+| `1` / `true` / `yes` / `on` | **deny**: 403 in every engine mode, DetectionOnly included (exactly the old `deny` + `ctl:ruleEngine=On`; a per-rule `SecRuleUpdateActionById <id> "ctl:ruleEngine=DetectionOnly"` still demotes the unchained 209646-209649) |
 
-The rules' disruptive action is `whpmpdeny` (deny mode: exactly
-`ctl:ruleEngine=On` + `deny`; otherwise no block). They flag `filename*=` /
+The rules carry `whpmpdeny` (disruptive, on the chain starter) and
+`whpmpengine` (where `ctl:ruleEngine=On` was: the last chain link); deny mode
+is exactly `ctl:ruleEngine=On` + `deny`, any other mode never blocks. They flag `filename*=` /
 `name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and
 Spring (non-ASCII names) send, so measure with `log` before `1`. WHP sets `log`
 by default and `1` per server (WHP: `scripts/apply-coraza-waf-mode.sh`, runbook
@@ -134,21 +135,31 @@ by default and `1` per server (WHP: `scripts/apply-coraza-waf-mode.sh`, runbook
 `TestMultipartStrictLogModeAudited`; every other waf-test runs with `1`.
 
 **Non-WHP deployments:** nothing to do; unset is off. To try it: run with
-`CORAZA_MULTIPART_STRICT=log`, count the hits below, then switch to `1` if
-nothing legitimate shows up.
+`CORAZA_MULTIPART_STRICT=log` under `SecRuleEngine DetectionOnly` (under `On`
+log-mode hits are not written to a RelevantOnly audit log), count the hits
+below, then switch to `1` if nothing legitimate shows up.
+
+The rule actions are custom (`whpmpdeny`, `whpmpengine`), so Coraza's own
+match text for a deny reads `Custom disruptive action triggered` rather than
+`Access denied`; ids, status and the audit fields are unchanged. The image
+build refuses a coraza-spoa whose Coraza version differs from
+`mpguard/go.mod` (mpguard reaches into Coraza internals).
 
 ### Counting log-mode hits per host
 
 On the host, over the audit log and its rotations (adjust the path to where
 `/var/log/coraza` is mounted; WHP: `/var/log/coraza`). One line per request
-and rule id, `logged` (log mode) or `denied`:
+and rule id: `logged`, or `request-blocked` when the request was blocked by
+any rule (the audit JSON does not say which one: in log mode that is another
+rule, e.g. CRS 949110; with `1` usually the multipart rule). Lines that are
+not complete JSON (a log being written or rotated) are skipped:
 
 ```bash
-zcat -f /var/log/coraza/audit.log* | jq -r '
-  ([.messages[]?.data.id | tonumber? | select((. >= 209631 and . <= 209634) or (. >= 209638 and . <= 209640) or (. >= 209646 and . <= 209649))] | unique) as $ids
+zcat -f /var/log/coraza/audit.log* | jq -R -r 'fromjson? // empty
+  | ([.messages[]?.data.id | tonumber? | select((. >= 209631 and . <= 209634) or (. >= 209638 and . <= 209640) or (. >= 209646 and . <= 209649))] | unique) as $ids
   | select(($ids | length) > 0)
   | ((.transaction.request.headers // {}) | to_entries | map(select(.key | ascii_downcase == "host")) | (.[0].value // ["-"]) | if type == "array" then .[0] else . end | ascii_downcase | sub(":[0-9]+$"; "")) as $host
-  | (if .transaction.is_interrupted then "denied" else "logged" end) as $what
+  | (if .transaction.is_interrupted then "request-blocked" else "logged" end) as $what
   | $ids[] | "\(.)\t\($what)\t\($host)"' | sort | uniq -c | sort -rn
 ```
 
