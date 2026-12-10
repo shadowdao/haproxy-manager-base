@@ -129,7 +129,7 @@ The rules' disruptive action is `whpmpdeny` (deny mode: exactly
 `name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and
 Spring (non-ASCII names) send, so measure with `log` before `1`. WHP sets `log`
 by default and `1` per server (WHP: `scripts/apply-coraza-waf-mode.sh`, runbook
-`docs/go-port/waf-multipart-strict.md`). Pinned by `waf-tests`
+`docs/runbooks/coraza-multipart-strict.md`). Pinned by `waf-tests`
 `TestMultipartStrictGate`, `TestMultipartStrictLogMode` and
 `TestMultipartStrictLogModeAudited`; every other waf-test runs with `1`.
 
