@@ -18,6 +18,10 @@ on:
     - cron: '0 6 * * 1'
   workflow_dispatch:
 
+# Workflow default for the task token: read-only. A job that really needs write declares it itself.
+permissions:
+  contents: read
+
 jobs:
   Mirror-Base:
     runs-on: ephemeral

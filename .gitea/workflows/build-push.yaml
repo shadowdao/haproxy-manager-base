@@ -14,6 +14,10 @@ on:
   # failed arm64 leg).
   workflow_dispatch:
 
+# Workflow default for the task token: read-only. A job that really needs write declares it itself.
+permissions:
+  contents: read
+
 # Multi-arch (linux/amd64 + linux/arm64) in ONE job on the trusted x86 runner.
 # Each platform is pushed BY DIGEST (untagged) to BOTH registries, then
 # scripts/assemble-multiarch-index.sh creates :latest, :<version> and :<sha>
