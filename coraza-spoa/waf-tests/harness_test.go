@@ -101,6 +101,17 @@ func buildWAFWithStrict(t *testing.T, val string, unset bool) coraza.WAF {
 // buildWAFWithStrictProfile is buildWAFWithStrict with a choice of profile
 // (enforce=true adds WHP's 949110 promotion).
 func buildWAFWithStrictProfile(t *testing.T, val string, unset, enforce bool) coraza.WAF {
+	return buildWAFWithStrictDirectives(t, val, unset, directives(true, enforce))
+}
+
+// buildWAFWithStrictEngine is the image profile with the final SecRuleEngine
+// set to engine (a non-WHP deployment running On).
+func buildWAFWithStrictEngine(t *testing.T, val, engine string) coraza.WAF {
+	return buildWAFWithStrictDirectives(t, val, false,
+		strings.Replace(directives(true, false), "SecRuleEngine DetectionOnly", "SecRuleEngine "+engine, 1))
+}
+
+func buildWAFWithStrictDirectives(t *testing.T, val string, unset bool, dirs string) coraza.WAF {
 	t.Helper()
 	wafMu.Lock()
 	defer wafMu.Unlock()
@@ -118,7 +129,7 @@ func buildWAFWithStrictProfile(t *testing.T, val string, unset, enforce bool) co
 		os.Setenv(strictEnv, val)
 	}
 	w, err := coraza.NewWAF(coraza.NewWAFConfig().
-		WithDirectives(directives(true, enforce)).
+		WithDirectives(dirs).
 		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
 	if err != nil {
 		t.Fatalf("WAF build failed: %v", err)
@@ -165,6 +176,8 @@ type req struct {
 type verdict struct {
 	blocked bool
 	rule    int
+	status  int    // interruption status (0 when not blocked)
+	action  string // interruption action
 	matched map[int]bool
 	// id -> "VAR:key" list for every match, for diagnostics
 	where map[int][]string
@@ -221,7 +234,7 @@ func run(w coraza.WAF, r req) verdict {
 	}
 	v := verdict{blocked: it != nil, matched: map[int]bool{}, where: map[int][]string{}}
 	if it != nil {
-		v.rule = it.RuleID
+		v.rule, v.status, v.action = it.RuleID, it.Status, it.Action
 	}
 	for _, mr := range tx.MatchedRules() {
 		id := mr.Rule().ID()
