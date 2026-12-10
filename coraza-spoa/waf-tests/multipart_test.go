@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/corazawaf/coraza/v3"
 )
 
 // 209630-209640 (overrides.conf): multipart shapes Coraza (Go mime/multipart)
@@ -342,4 +344,53 @@ func TestRuleIDsUniqueAcrossImage(t *testing.T) {
 	if len(seen) < 40 {
 		t.Fatalf("found only %d ids; the scan is broken", len(seen))
 	}
+}
+
+// The multipart differential denies are OPT-IN (non-WHP compatibility): with
+// CORAZA_MULTIPART_STRICT unset or falsy, rule 992909630 removes 209630-209640
+// and 209646-209649 in phase 1, so a .NET-style `filename*=` upload and the
+// raw-body shapes pass exactly as before 2026.11.12; with it set (WHP, and
+// every other test in this package) they are denied.
+func TestMultipartStrictGate(t *testing.T) {
+	dotnet := mpReq("www.example.com", "/upload.php", mpType,
+		mpPart(`Content-Disposition: form-data; name=file; filename=report.txt; filename*=utf-8''report.txt`, "hello world"))
+	raw := rawBypasses("hello world")
+	check := func(label string, w coraza.WAF, wantDeny bool) {
+		v := run(w, dotnet)
+		hit := false
+		for id := range v.matched {
+			if isDifferentialRule(id) && id != 209630 && id != 209635 && id != 209636 && id != 209637 {
+				hit = true
+			}
+		}
+		if wantDeny && !(v.blocked && isDifferentialDeny(v.rule)) {
+			t.Errorf("%s: .NET filename* upload not denied by 2096xx: blocked=%v rule=%d matched=%v", label, v.blocked, v.rule, v.ids())
+		}
+		if !wantDeny && (v.blocked || hit) {
+			t.Errorf("%s: .NET filename* upload hit the gated rules: blocked=%v rule=%d matched=%v", label, v.blocked, v.rule, v.ids())
+		}
+		for name, c := range raw {
+			r := req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: c.body,
+				headers: map[string]string{"X-WHP-WAF-Body": "complete"}}
+			v := run(w, r)
+			if wantDeny && !v.blocked {
+				t.Errorf("%s: raw shape %q not denied, matched %v", label, name, v.ids())
+			}
+			if !wantDeny {
+				if v.blocked {
+					t.Errorf("%s: raw shape %q blocked by %d with the gate off, matched %v", label, name, v.rule, v.ids())
+				}
+				for id := range v.matched {
+					if id >= 209631 && id <= 209649 && id != 209635 && id != 209636 && id != 209637 {
+						t.Errorf("%s: raw shape %q matched gated rule %d", label, name, id)
+					}
+				}
+			}
+		}
+	}
+	check("unset", buildWAFWithStrict(t, "", true), false)
+	check("0", buildWAFWithStrict(t, "0", false), false)
+	check("garbage", buildWAFWithStrict(t, "maybe", false), false)
+	check("1", buildWAFWithStrict(t, "1", false), true)
+	check("TRUE", buildWAFWithStrict(t, "TRUE", false), true)
 }

@@ -7,7 +7,11 @@ edge shares the Docker bridge `client-net` with every tenant site container;
 Docker allocates bridges from 172.16.0.0/12 (client-net is 172.18.0.0/16 on
 the fleet) and its default pools continue into 192.168.0.0/16. So `is_local`
 is the container's own loopback only (scripts/healthcheck.sh probes
-http://127.0.0.1/) and must not overlap any private range.
+http://127.0.0.1/) and must not overlap any private range -- WHEN
+HAPROXY_LOCAL_LOOPBACK_ONLY is set (WHP sets it). The image DEFAULT keeps the
+legacy loopback + RFC1918 scope so standalone (non-WHP) edges, whose LAN
+clients relied on the exemption, are unchanged by an image update
+(IsLocalDefaultScope / LoopbackOnlyFlag below).
 
 The client-net GATEWAY (where docker-proxy delivers host callers such as the
 WHP watchdog AND every hairpinning tenant) is one tenant-shared identity, so
@@ -87,12 +91,29 @@ WP_GATE_RULES = (
 )
 
 
-def render_listener(bridge_gateways=()):
+def _with_env(name, value, fn):
+    saved = os.environ.pop(name, None)
+    if value is not None:
+        os.environ[name] = value
+    try:
+        return fn()
+    finally:
+        os.environ.pop(name, None)
+        if saved is not None:
+            os.environ[name] = saved
+
+
+def render_listener(bridge_gateways=(), loopback_only=True):
+    """Render through the production helper (haproxy_manager.is_local_networks),
+    with HAPROXY_LOCAL_LOOPBACK_ONLY set (WHP) or unset (image default)."""
+    nets = _with_env('HAPROXY_LOCAL_LOOPBACK_ONLY', '1' if loopback_only else None,
+                     haproxy_manager.is_local_networks)
     return haproxy_manager.template_env.get_template('hap_listener.tpl').render(
         crt_path='/etc/haproxy/certs',
         suspension_enabled=False,
         coraza_spoe_backend=None,
         bridge_gateways=list(bridge_gateways),
+        is_local_networks=nets,
     )
 
 
@@ -171,6 +192,52 @@ class IsLocalScope(unittest.TestCase):
         allowed = [l for l in uses if any(f in l for f in GLOBAL_RULES)
                    or 'is_edge_health' in l]
         self.assertEqual(uses, allowed, 'is_bridge_gateway used outside the global limits')
+
+
+class IsLocalDefaultScope(unittest.TestCase):
+    """Image default (HAPROXY_LOCAL_LOOPBACK_ONLY unset): the legacy scope, so a
+    standalone edge's LAN clients keep their exemption across an update."""
+    LEGACY = ['127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']
+
+    def test_default_render_is_legacy_scope(self):
+        cfg = render_listener(loopback_only=False)
+        self.assertEqual(acl_args(cfg, 'is_local'), [['src'] + self.LEGACY])
+        for frag in GLOBAL_RULES + WP_GATE_RULES:
+            self.assertIn('!is_local', rule(cfg, frag), frag)
+
+    def test_template_without_the_variable_is_legacy_scope(self):
+        # Any renderer that does not pass is_local_networks (other tests,
+        # forks) must get the compatible scope, never the narrow one.
+        cfg = haproxy_manager.template_env.get_template('hap_listener.tpl').render(
+            crt_path='/etc/haproxy/certs', suspension_enabled=False,
+            coraza_spoe_backend=None, bridge_gateways=[])
+        self.assertEqual(acl_args(cfg, 'is_local'), [['src'] + self.LEGACY])
+
+    def test_generate_config_passes_the_helper(self):
+        import inspect
+        src = inspect.getsource(haproxy_manager.generate_config)
+        self.assertIn('is_local_networks = is_local_networks()', src)
+
+
+class LoopbackOnlyFlag(unittest.TestCase):
+    def test_parsing(self):
+        f = haproxy_manager.local_loopback_only
+        for v in ('1', 'true', 'TRUE', ' yes ', 'on'):
+            self.assertTrue(f(v), v)
+        for v in ('', '0', 'false', 'no', 'off', 'junk'):
+            self.assertFalse(f(v), v)
+
+    def test_unset_env_is_off(self):
+        self.assertFalse(_with_env('HAPROXY_LOCAL_LOOPBACK_ONLY', None,
+                                   haproxy_manager.local_loopback_only))
+        self.assertEqual(_with_env('HAPROXY_LOCAL_LOOPBACK_ONLY', None,
+                                   haproxy_manager.is_local_networks),
+                         IsLocalDefaultScope.LEGACY)
+
+    def test_set_env_is_loopback_only(self):
+        self.assertEqual(_with_env('HAPROXY_LOCAL_LOOPBACK_ONLY', '1',
+                                   haproxy_manager.is_local_networks),
+                         ['127.0.0.0/8', '::1'])
 
 
 class BridgeGatewayAcl(unittest.TestCase):

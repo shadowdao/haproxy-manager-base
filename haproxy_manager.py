@@ -3214,6 +3214,33 @@ def bridge_gateways(raw=None):
     return out
 
 
+# Legacy `is_local` scope: the RFC1918 ranges every image before 2026.11.13
+# exempted. Kept as the DEFAULT so standalone deployments (a home/office edge
+# whose LAN clients and hairpinned host services arrive from 10/8, 172.16/12 or
+# 192.168/16) keep their exemption across an image update.
+IS_LOCAL_LEGACY_NETS = ('127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+IS_LOCAL_LOOPBACK_NETS = ('127.0.0.0/8', '::1')
+
+
+def local_loopback_only(raw=None):
+    """True when HAPROXY_LOCAL_LOOPBACK_ONLY opts in to the narrow `is_local`.
+
+    OFF BY DEFAULT (non-WHP compatibility): `is_local` then covers loopback
+    plus 10/8, 172.16/12 and 192.168/16, as it always did. WHP sets it (its
+    lib-edge-container.sh) because the WHP edge shares the Docker bridge
+    client-net (172.16/12) with every tenant container, so a private-range
+    exemption there exempts tenants from every limit and WordPress gate.
+    Truthy values: 1, true, yes, on (same parsing as HAPROXY_SUSPENSION_ENABLED)."""
+    if raw is None:
+        raw = os.environ.get('HAPROXY_LOCAL_LOOPBACK_ONLY', '')
+    return (raw or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def is_local_networks():
+    """Sources rendered into `acl is_local src ...` (hap_listener.tpl)."""
+    return list(IS_LOCAL_LOOPBACK_NETS if local_loopback_only() else IS_LOCAL_LEGACY_NETS)
+
+
 def generate_config():
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -3334,6 +3361,7 @@ def generate_config():
             suspension_enabled = suspension_enabled,
             default_splash = default_splash,
             bridge_gateways = bridge_gateways(),
+            is_local_networks = is_local_networks(),
         )
         config_parts.append(listener_block)
 

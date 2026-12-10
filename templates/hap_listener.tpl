@@ -269,14 +269,18 @@ frontend web
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
     #
-    # is_local is the edge container's OWN loopback only (scripts/healthcheck.sh
-    # probes http://127.0.0.1/). It must never cover a private range: the edge
-    # sits on the shared Docker bridge client-net (allocated from
-    # 172.16.0.0/12, e.g. 172.18.0.0/16; Docker's default pools continue into
-    # 192.168.0.0/16) next to every tenant site container, and !is_local
-    # exempts a source from EVERY limit and WordPress gate below. Any other
-    # genuinely trusted source belongs in trusted_ips.list / trusted_ips.map.
-    acl is_local src 127.0.0.0/8 ::1
+    # is_local exempts a source from EVERY limit and WordPress gate below.
+    # Scope is rendered by haproxy_manager.is_local_networks():
+    #   * DEFAULT (standalone / non-WHP edges, unchanged from every image
+    #     before 2026.11.13): loopback + 10/8, 172.16/12, 192.168/16, so LAN
+    #     clients and hairpinned host services stay exempt.
+    #   * HAPROXY_LOCAL_LOOPBACK_ONLY=1 (WHP sets it): the edge container's OWN
+    #     loopback only (scripts/healthcheck.sh probes http://127.0.0.1/). WHP's
+    #     edge sits on the shared Docker bridge client-net (172.16/12; Docker's
+    #     default pools continue into 192.168/16) next to every tenant site
+    #     container, so a private range there would exempt tenants. Any other
+    #     genuinely trusted source belongs in trusted_ips.list / trusted_ips.map.
+    acl is_local src {{ (is_local_networks or ['127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']) | join(' ') }}
     # is_bridge_gateway matches NOTHING by default. It is an explicit opt-in
     # escape hatch: HAPROXY_BRIDGE_GATEWAY=<ipv4[,ipv4]> (container env,
     # haproxy_manager.bridge_gateways()) renders `src <addr>` and exempts that
@@ -321,7 +325,7 @@ frontend web
     # the login form, normal browsing, and the handful of POSTs a legit user
     # makes are unaffected; an offending IP can still browse, just not keep
     # hammering login. path_end also covers subdirectory WP installs. Honors the
-    # same whitelist (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway).
+    # same whitelist (is_local / trusted_ips.list / trusted_ips.map; NOT the bridge gateway).
     acl wp_login_path path_end /wp-login.php
     http-request track-sc1 var(txn.real_ip) table wp_bruteforce if METH_POST wp_login_path
     http-request tarpit deny_status 429 if METH_POST wp_login_path { sc_http_req_rate(1) gt 30 } !is_local !is_trusted_ip !is_whitelisted
@@ -373,7 +377,7 @@ frontend web
     # connections would exhaust HAProxy itself, so tying up the flooding IP's
     # connections is the cheaper and more effective response. path_end (not
     # path_beg) covers subdirectory WP installs, same reasoning as wp-login.
-    # Honors the same whitelist (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway)
+    # Honors the same whitelist (is_local / trusted_ips.list / trusted_ips.map; NOT the bridge gateway)
     # so health checks and trusted infrastructure are unaffected, and legit
     # clients under the threshold are never blocked outright.
     acl xmlrpc_path path_end /xmlrpc.php
@@ -538,7 +542,7 @@ frontend web
     # and load-styles.php / load-scripts.php, already allowed above.
     #
     # Honors the same whitelist as every other rule in this frontend
-    # (edge loopback / trusted_ips.list / trusted_ips.map; NOT the bridge gateway), and a per-site opt-out
+    # (is_local / trusted_ips.list / trusted_ips.map; NOT the bridge gateway), and a per-site opt-out
     # via /etc/haproxy/wpadmin_gate_exempt.list (operator-managed, seeded
     # empty by start-up.sh) for sites where a plugin legitimately serves
     # unauthenticated visitors from a /wp-admin/ URL outside this allowlist.
