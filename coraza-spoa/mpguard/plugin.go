@@ -12,7 +12,24 @@ import (
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
 )
 
-// TX variables the guard sets (rules 209646-209649 in overrides.conf read
+// TXMode is the opt-in switch, read from the transaction when the body
+// arrives (so a phase-1 SecAction sets it):
+//
+//	unset / 0 / anything else  off: the guard does nothing (no copy, no scan);
+//	                            the parser runs exactly as without mpguard.
+//	1                           on, following SecRuleEngine: rule 209650 denies
+//	                            when the engine is On, only logs in DetectionOnly.
+//	2                           on, forced: rules 209646-209649 deny in every
+//	                            engine mode (ctl:ruleEngine=On). WHP sets this.
+const TXMode = "whp_mpguard"
+
+// Enabled reports whether TXMode turns the guard on for this transaction.
+func Enabled(v plugintypes.TransactionVariables) bool {
+	m := v.TX().Get(TXMode)
+	return len(m) == 1 && (m[0] == "1" || m[0] == "2")
+}
+
+// TX variables the guard sets (rules 209646-209650 in overrides.conf read
 // them). Lowercase: Coraza's TX keys are case-insensitive, setvar lowercases.
 const (
 	TXAfterClose       = "whp_mp_after_close"
@@ -76,6 +93,9 @@ func Active() bool {
 }
 
 func (g *guard) ProcessRequest(r io.Reader, v plugintypes.TransactionVariables, o plugintypes.BodyProcessorOptions) error {
+	if !Enabled(v) {
+		return g.inner.ProcessRequest(r, v, o)
+	}
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {

@@ -52,7 +52,7 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 | `overrides.conf` | Day-one enforce list (`ctl:ruleEngine=On` for high-confidence rule IDs) |
 | `app-exclusions.conf` | Built-in, pass-only, target-scoped CRS exclusions for specific applications (Dolibarr editor fields), loaded before the CRS rules; ids 992900001-099 |
 | `waf-tests/` | Go tests (real Coraza + CRS) that pin `app-exclusions.conf` and the multipart rules in `overrides.conf`; run in the image build (`waftest` stage). `waf-tests/php-parity/run.sh` (Docker, not in the build) checks them against real PHP 8.3/8.5 |
-| `mpguard/` | Raw-body multipart pre-check compiled into the coraza-spoa binary (copied in as `internal/whpmpguard`, wrapping Coraza's multipart body processor); feeds deny rules 209646-209649. Unit tests run in the `waftest` stage |
+| `mpguard/` | Raw-body multipart pre-check compiled into the coraza-spoa binary (copied in as `internal/whpmpguard`, wrapping Coraza's multipart body processor); feeds rules 209646-209650, OFF unless `tx.whp_mpguard` is set (see below). Unit tests run in the `waftest` stage |
 | `README.md` | This file |
 
 ## Audit log
@@ -112,7 +112,7 @@ shows both. Nothing flattens or drops them.
 Local rehearsal (no real registry is touched): `scripts/e2e-coraza-multiarch.sh`
 (usage in its header).
 
-## Multipart raw-body pre-check (mpguard, rules 209646-209649)
+## Multipart raw-body pre-check (mpguard, rules 209646-209650)
 
 Coraza parses multipart with Go's `mime/multipart`; PHP's rfc1867 parser splits
 the same bytes differently in places no SecLang variable can show. `mpguard`
@@ -130,9 +130,32 @@ still gets every byte) and sets a TX variable that a deny rule in
 Truncated bodies (`X-WHP-WAF-Body: partial`, the edge's 16 KB cut, or no
 stamp from an older edge) never trip 209649, and mpguard judges a line only
 once its LF is inside the window, so a cut never causes a deny; shapes before
-the cut still do. Same engine range and `ctl:ruleEngine=On` convention as
-209610-209640 (break-glass 991000001 removes them; WHP keeps them in customer
-emergency mode).
+the cut still do. Same engine range as 209610-209640 (break-glass 991000001
+removes them; WHP keeps them in customer emergency mode).
+
+### The switch: `tx.whp_mpguard` (off by default)
+
+The pre-check is **off** in the image as shipped. Set it with a phase-1 rule
+in any file the config includes (`local-overrides.conf` or
+`pre-overrides.conf`):
+
+    SecAction "id:<your id>,phase:1,pass,nolog,t:none,setvar:tx.whp_mpguard=1"
+
+| Value | Effect |
+|---|---|
+| unset, `0`, anything else | off: mpguard neither copies nor scans the body, and no rule in 209646-209650 can match (the behaviour before mpguard existed) |
+| `1` | on, following `SecRuleEngine`: rule 209650 (one rule for every kind, the kind in its logdata) denies with 403 when the engine is `On` and only logs in `DetectionOnly` |
+| `2` | on, forced: 209646-209649 deny in every engine mode via `ctl:ruleEngine=On`, like the other 2096xx multipart rules. **WHP sets this** (rendered into `local-overrides.conf`) |
+
+**Non-WHP deployments** (home proxy and other users of this image): nothing
+changes unless you set the switch. The shapes it denies are ones PHP parses
+differently from Coraza; a non-PHP backend may read them fine, and some
+hand-rolled clients send them (an all-LF body, no closing delimiter,
+`Content-Transfer-Encoding: base64`/`quoted-printable`, a 4 KB+ part header).
+If you front PHP, start with `1` under `SecRuleEngine DetectionOnly`, read the
+209650 audit lines, then switch the engine (or use `2`). The
+`X-WHP-WAF-Body: complete` stamp 209649 needs comes from this repo's HAProxy
+template; without it 209649 never fires.
 
 Proof against real PHP: `cd coraza-spoa/waf-tests && php-parity/run.sh`
 starts `php:8.3-cli` and `php:8.5-cli` and asserts (1) every bypass shape

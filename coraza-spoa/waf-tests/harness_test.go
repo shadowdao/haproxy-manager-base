@@ -43,7 +43,16 @@ SecRule REQUEST_HEADERS:Host "@rx ^(?:crm\.example\.com|erp\.example\.org)(?::[0
     "t:none,t:lowercase,setvar:tx.whp_app_dolibarr=1"
 `
 
+// whpMpguard is the line WHP renders into local-overrides.conf: the mpguard
+// raw-body pre-check on, forced (209646-209649 deny in every engine mode).
+// The image ships it off (see mpguard_mode_test.go for 0/1).
+const whpMpguard = `SecAction "id:991900028,phase:1,pass,nolog,t:none,setvar:tx.whp_mpguard=2"`
+
 func directives(withExcl, enforce bool) string {
+	return directivesWith(withExcl, enforce, whpMpguard, "DetectionOnly")
+}
+
+func directivesWith(withExcl, enforce bool, local, engine string) string {
 	excl := ""
 	if withExcl {
 		excl = "Include " + abs("../app-exclusions.conf")
@@ -64,9 +73,10 @@ Include @crs-setup.conf.example
 Include @owasp_crs/*.conf
 Include %s
 %s
-SecRuleEngine DetectionOnly
+%s
+SecRuleEngine %s
 SecAuditEngine Off
-`, optIn, excl, abs("../overrides.conf"), promo)
+`, optIn, excl, abs("../overrides.conf"), promo, local, engine)
 }
 
 func abs(p string) string {
