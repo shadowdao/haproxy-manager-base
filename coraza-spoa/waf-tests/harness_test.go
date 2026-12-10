@@ -77,6 +77,55 @@ func abs(p string) string {
 	return a
 }
 
+// strictEnv gates the multipart parser-differential denies (overrides.conf
+// rule 992909630, operator @whpEnvFlag in coraza-spoa/mpguard/envflag.go).
+// WHP runs its sidecar with it set, so every profile below models WHP: the
+// env is set before any WAF is built (the operator reads it at rule load).
+// TestMultipartStrictGate builds its own WAFs with it unset / "0" to pin the
+// image default (a standalone, non-WHP deployment).
+const strictEnv = "CORAZA_MULTIPART_STRICT"
+
+func TestMain(m *testing.M) {
+	os.Setenv(strictEnv, "1")
+	os.Exit(m.Run())
+}
+
+// buildWAFWithStrict builds an uncached image-profile WAF (exclusions on,
+// detect-only + baked promotions) with CORAZA_MULTIPART_STRICT set to val,
+// or unset when unset is true. Holds wafMu so no cached build sees the
+// temporary value.
+func buildWAFWithStrict(t *testing.T, val string, unset bool) coraza.WAF {
+	return buildWAFWithStrictProfile(t, val, unset, false)
+}
+
+// buildWAFWithStrictProfile is buildWAFWithStrict with a choice of profile
+// (enforce=true adds WHP's 949110 promotion).
+func buildWAFWithStrictProfile(t *testing.T, val string, unset, enforce bool) coraza.WAF {
+	t.Helper()
+	wafMu.Lock()
+	defer wafMu.Unlock()
+	saved, had := os.LookupEnv(strictEnv)
+	defer func() {
+		if had {
+			os.Setenv(strictEnv, saved)
+		} else {
+			os.Unsetenv(strictEnv)
+		}
+	}()
+	if unset {
+		os.Unsetenv(strictEnv)
+	} else {
+		os.Setenv(strictEnv, val)
+	}
+	w, err := coraza.NewWAF(coraza.NewWAFConfig().
+		WithDirectives(directives(true, enforce)).
+		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
+	if err != nil {
+		t.Fatalf("WAF build failed: %v", err)
+	}
+	return w
+}
+
 var (
 	wafMu sync.Mutex
 	wafs  = map[string]coraza.WAF{}

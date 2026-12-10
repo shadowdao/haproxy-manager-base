@@ -380,6 +380,38 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
+| `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
+| `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
+
+## Non-WHP deployments (standalone edges)
+
+This image is also run outside WHP (e.g. a home/office edge in front of LAN
+services, usually without `HAPROXY_API_KEY`). WHP-driven hardening that could
+change behaviour for such a deployment is **opt-in**: the image default keeps
+the old behaviour and WHP switches the new one on explicitly from
+`scripts/lib-edge-container.sh` / `scripts/apply-coraza-waf-mode.sh`.
+
+| Flag | Container | Default (standalone) | WHP sets | What changes when set |
+|------|-----------|----------------------|----------|------------------------|
+| `HAPROXY_LOCAL_LOOPBACK_ONLY=1` | haproxy-manager | off: LAN (`10/8`, `172.16/12`, `192.168/16`) and loopback sources are exempt from the global limits and the wp-login / xmlrpc / wp batch / wp-admin gates, as before 2026.11.13 | yes | only loopback is exempt; LAN clients and hairpinned host services become subject to the limits and WordPress gates (add them to `trusted_ips.list` / `trusted_ips.map` if they need the exemption) |
+| `CORAZA_MULTIPART_STRICT=1` | coraza-spoa | off: the multipart parser-differential denies 209630-209640 and 209646-209649 are removed per request (rule 992909630) | yes | those shapes are denied in every WAF mode, including DetectionOnly. Denies `filename*=` / `name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and Spring (non-ASCII names) send |
+
+Not flag-gated (applies to every deployment):
+
+* `:8000` API: still no key required unless `HAPROXY_API_KEY` is set.
+* `/.edge-health` and `/` with `Host: localhost`/`127.0.0.1` over plain HTTP
+  answer `200 ok` (liveness probes) before any limit, since 2026.11.13. Other
+  hosts are not affected; before, those two requests got the unrouted-host
+  splash (or the default-backend page with `HAPROXY_DEFAULT_SPLASH=off`). A
+  standalone edge that routes the hostname `localhost` itself loses those two
+  paths for it.
+* `haproxy_tarpit_config.txt` (a reference file, not used by the image) now
+  allows only `127.0.0.1` for its `trusted_networks` and stats ACLs.
+* The Dolibarr exclusions (992900011-) and denies (209641-209645) only act on
+  hosts an operator opted in to the Dolibarr profile.
+
+Before updating a standalone edge, pin the tag you test (`:<VERSION>`), not
+`:latest`, and read this table.
 
 ## Default Splash (unrouted hosts)
 

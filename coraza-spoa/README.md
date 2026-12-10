@@ -112,6 +112,20 @@ shows both. Nothing flattens or drops them.
 Local rehearsal (no real registry is touched): `scripts/e2e-coraza-multiarch.sh`
 (usage in its header).
 
+## Multipart strict mode (`CORAZA_MULTIPART_STRICT`, opt-in)
+
+The multipart parser-differential denies (209630-209640 in `overrides.conf`,
+and 209646-209649 fed by mpguard below) are **off unless the container runs
+with `CORAZA_MULTIPART_STRICT=1`** (also `true`/`yes`/`on`). WHP sets it in
+`scripts/apply-coraza-waf-mode.sh`. Without it, rule 992909630 removes them
+per transaction in phase 1 (operator `@whpEnvFlag`, compiled in from
+`mpguard/envflag.go`, reads the process env once at rule load), so a
+standalone deployment keeps the pre-2026.11.12 behaviour. When on, they deny
+in every engine mode, DetectionOnly included, and they deny `filename*=` /
+`name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and
+Spring (non-ASCII names) send. Pinned by `waf-tests` `TestMultipartStrictGate`;
+every other waf-test runs with it set (WHP's shape).
+
 ## Multipart raw-body pre-check (mpguard, rules 209646-209649)
 
 Coraza parses multipart with Go's `mime/multipart`; PHP's rfc1867 parser splits
