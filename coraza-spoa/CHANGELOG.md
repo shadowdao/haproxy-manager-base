@@ -19,7 +19,9 @@ on. Newest first.
   Content-Transfer-Encoding, 4 KB+ part header lines) are PHP parser
   differentials; a non-PHP backend may not need them blocked.
 - WHP: must render `tx.whp_mpguard=2` and keep 209630-209650 in its
-  emergency keep / protected lists.
+  emergency keep / protected lists. **Rollout order: the WHP release that
+  renders the switch first, then this image.** This image under an older WHP
+  silently turns 209646-209649 off; an older image ignores the switch.
 
 ## 2026-12-09: mpguard raw-body multipart pre-check (PR #36)
 

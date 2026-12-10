@@ -47,6 +47,16 @@ func modeWAF(t *testing.T, mode, engine string) coraza.WAF {
 func TestMpguardModes(t *testing.T) {
 	// Payload "hello world": nothing but the raw-body rules can deny it.
 	bypasses := rawBypasses("hello world")
+	guardDenies := map[string]int{} // engine On: denies by the raw-body rule itself
+	defer func() {
+		// Most of these bodies get to the raw-body rule before any stock
+		// rule denies: prove the rule itself denies under SecRuleEngine On.
+		for _, m := range []string{"1", "2"} {
+			if guardDenies[m] < 3 {
+				t.Errorf("mode %s, engine On: only %d bodies denied by the raw-body rule itself", m, guardDenies[m])
+			}
+		}
+	}()
 	for _, tc := range []struct {
 		mode, engine string
 		deny         bool // want a 403
@@ -102,6 +112,9 @@ func TestMpguardModes(t *testing.T) {
 				if !v.blocked || (guardDeny && v.rule != want) {
 					t.Errorf("%s: blocked=%v by %d, want %d; matched %v", tag, v.blocked, v.rule, want, v.ids())
 				}
+				if guardDeny {
+					guardDenies[tc.mode]++
+				}
 			}
 			for id := 209646; id <= 209650; id++ {
 				if id != want && v.matched[id] {
@@ -112,13 +125,25 @@ func TestMpguardModes(t *testing.T) {
 	}
 }
 
-// Mode 2 must not leave the engine forced On for anything else: a legit
-// upload with an ordinary CRS hit stays detect-only in a DetectionOnly config.
-func TestMpguardModeTwoDoesNotForceEngineOnCleanBodies(t *testing.T) {
-	w := modeWAF(t, "2", "DetectionOnly")
+// Mode 2 must not leave the engine forced On for anything else: a clean-framed
+// multipart body (no mpguard finding) whose field scores past 949110 is only
+// logged in a DetectionOnly config, and blocked once the engine is On.
+func TestMpguardModeTwoDoesNotForceEngineOn(t *testing.T) {
+	for name, pl := range map[string]string{"xss": xssPayload, "sqli": sqliPayload} {
+		body := mpPart(`Content-Disposition: form-data; name="q"`, pl) + "--XB--\r\n"
+		r := req{host: "www.example.com", uri: "/x.php", ctype: mpType, body: body,
+			headers: map[string]string{"X-WHP-WAF-Body": "complete"}}
+		v := run(modeWAF(t, "2", "DetectionOnly"), r)
+		if v.blocked || !v.matched[949110] {
+			t.Errorf("%s, mode 2 DetectionOnly: blocked=%v by %d, 949110 matched=%v; want logged only", name, v.blocked, v.rule, v.matched[949110])
+		}
+		if v := run(modeWAF(t, "2", "On"), r); !v.blocked || (v.rule >= 209646 && v.rule <= 209650) {
+			t.Errorf("%s, mode 2 On: blocked=%v by %d; want a stock CRS deny", name, v.blocked, v.rule)
+		}
+	}
 	for name, r := range clientBodies() {
 		r.headers = map[string]string{"X-WHP-WAF-Body": "complete"}
-		if v := run(w, r); v.blocked {
+		if v := run(modeWAF(t, "2", "DetectionOnly"), r); v.blocked {
 			t.Errorf("%s: blocked by %d (%v)", name, v.rule, v.ids())
 		}
 	}
