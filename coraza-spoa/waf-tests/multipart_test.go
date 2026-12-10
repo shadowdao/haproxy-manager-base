@@ -355,7 +355,11 @@ func TestMultipartStrictGate(t *testing.T) {
 	dotnet := mpReq("www.example.com", "/upload.php", mpType,
 		mpPart(`Content-Disposition: form-data; name=file; filename=report.txt; filename*=utf-8''report.txt`, "hello world"))
 	raw := rawBypasses("hello world")
+	// In the enforce profile CRS's own anomaly score (949110) may still block
+	// some shapes, as it did before the gate existed; only the gated rules
+	// must stay silent there.
 	check := func(label string, w coraza.WAF, wantDeny bool) {
+		crsMayBlock := strings.HasSuffix(label, "/enforce")
 		v := run(w, dotnet)
 		hit := false
 		for id := range v.matched {
@@ -366,7 +370,7 @@ func TestMultipartStrictGate(t *testing.T) {
 		if wantDeny && !(v.blocked && isDifferentialDeny(v.rule)) {
 			t.Errorf("%s: .NET filename* upload not denied by 2096xx: blocked=%v rule=%d matched=%v", label, v.blocked, v.rule, v.ids())
 		}
-		if !wantDeny && (v.blocked || hit) {
+		if !wantDeny && ((v.blocked && (!crsMayBlock || isDifferentialRule(v.rule))) || hit) {
 			t.Errorf("%s: .NET filename* upload hit the gated rules: blocked=%v rule=%d matched=%v", label, v.blocked, v.rule, v.ids())
 		}
 		for name, c := range raw {
@@ -377,7 +381,7 @@ func TestMultipartStrictGate(t *testing.T) {
 				t.Errorf("%s: raw shape %q not denied, matched %v", label, name, v.ids())
 			}
 			if !wantDeny {
-				if v.blocked {
+				if v.blocked && (!crsMayBlock || isDifferentialRule(v.rule)) {
 					t.Errorf("%s: raw shape %q blocked by %d with the gate off, matched %v", label, name, v.rule, v.ids())
 				}
 				for id := range v.matched {
@@ -391,6 +395,8 @@ func TestMultipartStrictGate(t *testing.T) {
 	check("unset", buildWAFWithStrict(t, "", true), false)
 	check("0", buildWAFWithStrict(t, "0", false), false)
 	check("garbage", buildWAFWithStrict(t, "maybe", false), false)
+	check("unset/enforce", buildWAFWithStrictProfile(t, "", true, true), false)
 	check("1", buildWAFWithStrict(t, "1", false), true)
+	check("1/enforce", buildWAFWithStrictProfile(t, "1", false, true), true)
 	check("TRUE", buildWAFWithStrict(t, "TRUE", false), true)
 }

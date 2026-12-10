@@ -95,6 +95,12 @@ func TestMain(m *testing.M) {
 // or unset when unset is true. Holds wafMu so no cached build sees the
 // temporary value.
 func buildWAFWithStrict(t *testing.T, val string, unset bool) coraza.WAF {
+	return buildWAFWithStrictProfile(t, val, unset, false)
+}
+
+// buildWAFWithStrictProfile is buildWAFWithStrict with a choice of profile
+// (enforce=true adds WHP's 949110 promotion).
+func buildWAFWithStrictProfile(t *testing.T, val string, unset, enforce bool) coraza.WAF {
 	t.Helper()
 	wafMu.Lock()
 	defer wafMu.Unlock()
@@ -112,7 +118,7 @@ func buildWAFWithStrict(t *testing.T, val string, unset bool) coraza.WAF {
 		os.Setenv(strictEnv, val)
 	}
 	w, err := coraza.NewWAF(coraza.NewWAFConfig().
-		WithDirectives(directives(true, false)).
+		WithDirectives(directives(true, enforce)).
 		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
 	if err != nil {
 		t.Fatalf("WAF build failed: %v", err)
