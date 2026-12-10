@@ -394,7 +394,7 @@ the old behaviour and WHP switches the new one on explicitly from
 | Flag | Container | Default (standalone) | WHP sets | What changes when set |
 |------|-----------|----------------------|----------|------------------------|
 | `HAPROXY_LOCAL_LOOPBACK_ONLY=1` | haproxy-manager | off: LAN (`10/8`, `172.16/12`, `192.168/16`) and loopback sources are exempt from the global limits and the wp-login / xmlrpc / wp batch / wp-admin gates, as before 2026.11.13 | yes | only loopback is exempt; LAN clients and hairpinned host services become subject to the limits and WordPress gates (add them to `trusted_ips.list` / `trusted_ips.map` if they need the exemption) |
-| `CORAZA_MULTIPART_STRICT=1` | coraza-spoa | off: the multipart parser-differential denies 209630-209640 and 209646-209649 are removed per request (rule 992909630) | yes | those shapes are denied in every WAF mode, including DetectionOnly. Denies `filename*=` / `name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and Spring (non-ASCII names) send |
+| `CORAZA_MULTIPART_STRICT=log` or `=1` | coraza-spoa | off: the multipart parser-differential rules 209630-209640 and 209646-209649 are removed per request (rule 992909630) | yes (`log`, then `1` per server) | `log`: those shapes are only logged (audit log, own rule ids, never a deny). `1`: denied in every WAF mode, including DetectionOnly. They flag `filename*=` / `name*=`, which .NET `MultipartFormDataContent`, PowerShell 7 `-Form` and Spring (non-ASCII names) send; see coraza-spoa/README.md "Multipart strict mode" |
 
 Not flag-gated (applies to every deployment):
 

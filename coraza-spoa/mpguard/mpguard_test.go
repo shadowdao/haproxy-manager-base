@@ -164,3 +164,13 @@ func TestGuardRegistered(t *testing.T) {
 		t.Fatal("multipart body processor is not the guard")
 	}
 }
+
+func TestParseStrict(t *testing.T) {
+	for in, want := range map[string]StrictMode{"": StrictOff, "0": StrictOff, "no": StrictOff, "maybe": StrictOff,
+		"log": StrictLog, " LOG ": StrictLog, "Log": StrictLog,
+		"1": StrictDeny, "true": StrictDeny, "YES": StrictDeny, "on": StrictDeny} {
+		if got := ParseStrict(in); got != want {
+			t.Errorf("ParseStrict(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

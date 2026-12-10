@@ -263,9 +263,9 @@ func TestLegitMultipartPasses(t *testing.T) {
 	}
 }
 
-// overrides.conf invariants for 209630-209640: inside the engine range
-// (break-glass 991000001 removes 200000-209999), every deny flips the engine
-// itself, and never on a chain starter.
+// overrides.conf invariants for 209630-209649: inside the engine range
+// (break-glass 991000001 removes 200000-209999), every deny is whpmpdeny on
+// the chain starter and no rule carries a ctl.
 func TestDifferentialRuleInvariants(t *testing.T) {
 	b, err := os.ReadFile(abs("../overrides.conf"))
 	if err != nil {
@@ -298,17 +298,21 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 			continue
 		}
 		seen[id] = true
-		deny := strings.Contains(r[0], ",deny,")
-		for i, link := range r {
-			if strings.Contains(link, "ctl:ruleEngine=On") && (i != len(r)-1 || (len(r) > 1 && i == 0)) {
-				t.Errorf("%d: ctl:ruleEngine=On on link %d of %d (must be the last link)", id, i, len(r))
+		// The gated denies use whpmpdeny (deny + engine On only with
+		// CORAZA_MULTIPART_STRICT=1, nothing in log mode), never a plain
+		// deny or a ctl of their own: a ctl:ruleEngine=On would force the
+		// engine on in log mode too.
+		all := strings.Join(r, " ")
+		if strings.Contains(r[0], ",deny,") {
+			t.Errorf("%d: plain deny; the gated rules must use whpmpdeny", id)
+		}
+		if strings.Contains(all, "ctl:") {
+			t.Errorf("%d: carries a ctl; whpmpdeny does the engine switch itself", id)
+		}
+		for i, link := range r[1:] {
+			if strings.Contains(link, "whpmpdeny") {
+				t.Errorf("%d: whpmpdeny on chain link %d (must be on the starter)", id, i+1)
 			}
-		}
-		if deny && !strings.Contains(r[len(r)-1], "ctl:ruleEngine=On") {
-			t.Errorf("%d: deny without ctl:ruleEngine=On on its last link (would not deny in detect mode)", id)
-		}
-		if !deny && strings.Contains(strings.Join(r, " "), "ctl:") {
-			t.Errorf("%d: pass rule carries a ctl", id)
 		}
 	}
 	for id := 209630; id <= 209649; id++ {
@@ -399,4 +403,63 @@ func TestMultipartStrictGate(t *testing.T) {
 	check("1", buildWAFWithStrict(t, "1", false), true)
 	check("1/enforce", buildWAFWithStrictProfile(t, "1", false, true), true)
 	check("TRUE", buildWAFWithStrict(t, "TRUE", false), true)
+}
+
+// CORAZA_MULTIPART_STRICT=log: every gated rule still matches and is logged
+// with its own id, but none denies and none switches the engine on, in the
+// image (DetectionOnly) and enforce profiles and under SecRuleEngine On.
+func TestMultipartStrictLogMode(t *testing.T) {
+	dotnet := func(val string) req {
+		return mpReq("www.example.com", "/upload.php", mpType,
+			mpPart(`Content-Disposition: form-data; name=file; filename=report.txt; filename*=utf-8''report.txt`, val))
+	}
+	type tc struct {
+		name string
+		r    req
+		rule int
+	}
+	cases := []tc{{".NET filename*", dotnet("hello world"), 209633}}
+	for name, c := range rawBypasses("hello world") {
+		cases = append(cases, tc{"raw " + name, req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: c.body,
+			headers: map[string]string{"X-WHP-WAF-Body": "complete"}}, c.rule})
+	}
+	for _, p := range []struct {
+		label        string
+		w            coraza.WAF
+		stockMayDeny bool // engine On / 949110 promoted: CRS or 200002 may deny as before
+	}{
+		{"log/image", buildWAFWithStrict(t, "log", false), false},
+		{"LOG/image", buildWAFWithStrict(t, " LOG ", false), false},
+		{"log/enforce", buildWAFWithStrictProfile(t, "log", false, true), true},
+		{"log/engine-on", buildWAFWithStrictEngine(t, "log", "On"), true},
+	} {
+		logged := 0
+		for _, c := range cases {
+			v := run(p.w, c.r)
+			if v.blocked && (isDifferentialRule(v.rule) || !p.stockMayDeny) {
+				t.Errorf("%s %s: blocked by %d in log mode, matched %v", p.label, c.name, v.rule, v.ids())
+				continue
+			}
+			if v.blocked {
+				continue // a stock rule got there first; nothing to say about 2096xx
+			}
+			if !v.matched[c.rule] && !(c.rule != 209640 && v.matched[209640]) {
+				t.Errorf("%s %s: rule %d not logged, matched %v", p.label, c.name, c.rule, v.ids())
+			}
+			logged++
+		}
+		if logged < len(cases)/2 {
+			t.Errorf("%s: only %d of %d cases reached the gated rules", p.label, logged, len(cases))
+		}
+	}
+	// Log mode never turns blocking on: an XSS value in a .NET-style upload is
+	// logged only in the image profile (DetectionOnly, 949110 not promoted),
+	// while =1 denies it through 209633.
+	x := dotnet(xssPayload)
+	if v := run(buildWAFWithStrict(t, "log", false), x); v.blocked || !v.matched[209633] {
+		t.Errorf("log/image XSS: blocked=%v by %d, 209633 matched=%v; want logged only", v.blocked, v.rule, v.matched[209633])
+	}
+	if v := run(buildWAFWithStrict(t, "1", false), x); !v.blocked || v.rule != 209633 {
+		t.Errorf("1/image XSS: blocked=%v by %d, want 209633", v.blocked, v.rule)
+	}
 }
