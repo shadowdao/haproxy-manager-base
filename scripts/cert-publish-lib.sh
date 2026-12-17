@@ -457,13 +457,14 @@ haproxy_config_ok() {
 # master_reload() in haproxy_manager.py (read the block comment there for the
 # incident and the measured HAProxy 3.2 answers); same lock file, same rules:
 #   * never trust socat's exit status: the master answers a rejected reload in
-#     the BODY and socat still exits 0. Success needs the answer's final
-#     `Success=` line to be 1 (when present) and "Loading success.", AND
+#     the BODY and socat still exits 0. Success needs the answer's `Success=`
+#     header line (the first one) to be 1 (when present) and "Loading
+#     success.", AND
 #     `show proc` showing the master reload counter increased (or a new master)
 #     and a worker pid that was not there before;
 #   * read the answer with `socat -t`: the default 0.5 s gives up before a
 #     slow reload answers (MEASURED: empty body, exit 0);
-#   * a final `Success=0` (or, without a Success line, "Loading failure" /
+#   * a `Success=0` header (or, without a Success line, "Loading failure" /
 #     "Fatal errors found" / [ALERT] without success) = the config was refused:
 #     fail at once, no retry;
 #   * anything else unverified (busy, refused connection, empty answer, a
@@ -472,9 +473,12 @@ haproxy_config_ok() {
 #     (returns 0: HAProxy itself said "Loading success.").
 # Serialized with the Python side through flock(1) on the same lock file
 # (default /run/haproxy-reload.lock, /tmp/haproxy-reload.lock when /run is not
-# writable; a symlink there is refused, like Python's O_NOFOLLOW). The lock fd
-# is closed in the subshells that run socat, so a killed script cannot leave
-# a child holding it.
+# writable; a symlink there is refused, like Python's O_NOFOLLOW). Every
+# helper that runs inside $(...) while the lock is held, and every sleep,
+# closes the lock fd first, and every socat runs under `timeout`, so if this
+# script is killed no surviving child keeps the lock beyond a few
+# milliseconds (short awk/grep/sed filters on in-memory text may still have
+# it open while they finish).
 # Returns 0 only when the reload is verified (or body-only); otherwise logs why
 # and returns 1.
 #
@@ -488,6 +492,7 @@ haproxy_config_ok() {
 
 # _hmr_seconds VALUE DEFAULT -> a positive decimal number of seconds.
 _hmr_seconds() {
+    _hmr_drop_lock_fd
     local v="$1"
     case "$v" in .[0-9]*) v="0$v" ;; esac
     if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v x="$v" 'BEGIN { exit !(x > 0) }'; then
@@ -498,18 +503,35 @@ _hmr_seconds() {
 }
 
 _hmr_now_ms() {
+    _hmr_drop_lock_fd
     local t
     t="$(date +%s%3N)"
     case "$t" in *N*|'') echo $(( $(date +%s) * 1000 )) ;; *) echo "$t" ;; esac
 }
 
 # Close the reload-lock fd in the CURRENT (sub)shell. Called first inside every
-# $(...) that runs socat, so neither that subshell nor socat holds the lock if
-# this script is killed mid-reload. Never call it outside a subshell.
+# $(...) / helper that runs while the lock is held, so neither that subshell
+# nor its children hold the lock if this script is killed mid-reload. The
+# helpers that call it are ONLY ever used inside $(...): calling one in the
+# main shell would release the lock.
 _hmr_drop_lock_fd() {
     if [ -n "${_HMR_LOCK_FD:-}" ]; then
         exec {_HMR_LOCK_FD}>&-
     fi
+}
+
+# sleep without the lock fd (a killed script must not leave `sleep` holding it)
+_hmr_sleep() {
+    ( _hmr_drop_lock_fd; exec sleep "$1" )
+}
+
+# _hmr_socat_t T ARGS... : socat -t T under a hard `timeout T+2`, the same
+# bound Python puts on its socat (subprocess timeout).
+_hmr_socat_t() {
+    local t="$1" hard
+    shift
+    hard="$(awk -v t="$t" 'BEGIN { printf "%.1f", t + 2 }')"
+    timeout "$hard" socat -t "$t" "$@"
 }
 
 _hmr_lock_path() {
@@ -526,8 +548,9 @@ _hmr_lock_path() {
 # (workers / old workers, "-" when empty, FAILED "-" when not shown), or
 # nothing when `show proc` cannot be read or parsed.
 _haproxy_show_proc_summary() {
+    _hmr_drop_lock_fd
     local sock="${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}" out
-    out="$(_hmr_drop_lock_fd; printf 'show proc\n' | socat -t 3 stdio "$sock" 2>/dev/null)" || return 0
+    out="$(printf 'show proc\n' | _hmr_socat_t 3 stdio "$sock" 2>/dev/null)" || return 0
     printf '%s\n' "$out" | awk '
         BEGIN { col = 3; sec = "" }
         # Columns are the <...> names ("<relative PID>" is one column).
@@ -556,6 +579,7 @@ _haproxy_show_proc_summary() {
 # _haproxy_reload_new_worker PRE POST -> prints the new worker pid(s), returns
 # 0 when POST shows a counted reload (or a new master) and a new worker.
 _haproxy_reload_new_worker() {
+    _hmr_drop_lock_fd
     local pre="$1" post="$2" pre_mp pre_rl _f pre_w pre_o mp rl _f2 w _o pid new=""
     read -r pre_mp pre_rl _f pre_w pre_o <<<"$pre"
     read -r mp rl _f2 w _o <<<"$post"
@@ -573,10 +597,13 @@ _haproxy_reload_new_worker() {
 
 # _haproxy_reload_verdict BODY RC -> prints ok | load_failed | rejected
 _haproxy_reload_verdict() {
+    _hmr_drop_lock_fd
     local body="$1" rc="$2" last
-    last="$(printf '%s\n' "$body" | sed -n 's/^[[:space:]]*Success=\([0-9][0-9]*\)[[:space:]]*$/\1/p' | tail -n 1)"
+    last="$(printf '%s\n' "$body" | sed -n 's/^[[:space:]]*Success=\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1)"
     if [ -n "$last" ]; then
-        # The final Success= line is authoritative over earlier marker text.
+        # The Success= header (first line of a real answer) is authoritative
+        # over marker text in the log below it; with a header we always
+        # return here (Success=1 unconfirmed = rejected, never load_failed).
         if [ "$last" = 0 ]; then echo load_failed; return; fi
         if [ "$rc" -eq 0 ] && printf '%s' "$body" | grep -qF 'Loading success'; then echo ok; return; fi
         echo rejected; return
@@ -599,7 +626,7 @@ _haproxy_master_reload_locked() {
 
     for attempt in 1 2; do
         pre="$(_haproxy_show_proc_summary)"
-        body="$(_hmr_drop_lock_fd; printf 'reload\n' | socat -t "$timeout" stdio "$sock" 2>&1)"
+        body="$(_hmr_drop_lock_fd; printf 'reload\n' | _hmr_socat_t "$timeout" stdio "$sock" 2>&1)"
         rc=$?
         verdict="$(_haproxy_reload_verdict "$body" "$rc")"
         if [ "$verdict" = load_failed ]; then
@@ -619,7 +646,7 @@ _haproxy_master_reload_locked() {
                     return 0
                 fi
                 [ "$(_hmr_now_ms)" -ge "$deadline_ms" ] && break
-                sleep 0.2
+                _hmr_sleep 0.2
             done
             notes="$notes attempt $attempt: 'Loading success.' but no new worker within ${verify}s (before [$pre] after [$post]);"
         elif [ "$rc" -ne 0 ]; then
@@ -629,7 +656,7 @@ _haproxy_master_reload_locked() {
         else
             notes="$notes attempt $attempt: no 'Loading success.' in answer: $(printf '%s' "$body" | head -c 300 | tr '\n' ' ');"
         fi
-        [ "$attempt" -lt 2 ] && sleep "$retry_wait"
+        [ "$attempt" -lt 2 ] && _hmr_sleep "$retry_wait"
     done
     log_error "HAProxy reload NOT verified after 2 attempts; HAProxy may still be serving the previous configuration:$notes"
     return 1

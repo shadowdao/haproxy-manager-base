@@ -196,7 +196,7 @@ docker exec haproxy-manager bash -c ". /haproxy/scripts/cert-publish-lib.sh; hap
 
 **The injection point matters.** Insert AFTER `http-request send-spoe-group coraza coraza-req`, because the SPOE call overwrites `txn.coraza.action` based on the real Coraza verdict — if you inject before it, your override is wiped.
 
-**The reload mechanism matters.** Use the verified helper `haproxy_master_reload` (as above; it exits non-zero and says why if HAProxy did not load the config) or `curl -s http://127.0.0.1:8000/api/reload` from the host. Never a bare `echo reload | socat stdio /tmp/haproxy-cli`: socat exits 0 even when the master rejects the reload, and with its default 0.5 s timeout a slow reload answers nothing. The container is python-based but doesn't have `kill` in PATH, and `docker kill --signal=HUP` signals the python manager (PID 1), not haproxy.
+**The reload mechanism matters.** Use the verified helper `haproxy_master_reload` (as above; it exits non-zero and says why if HAProxy did not load the config) or the API from inside the container (edges set `HAPROXY_API_KEY`; `-f` makes a 500 "reload not verified" fail the command): `docker exec haproxy-manager sh -c 'curl -fsS -H "Authorization: Bearer $HAPROXY_API_KEY" http://127.0.0.1:8000/api/reload'`. Never a bare `echo reload | socat stdio /tmp/haproxy-cli`: socat exits 0 even when the master rejects the reload, and with its default 0.5 s timeout a slow reload answers nothing. The container is python-based but doesn't have `kill` in PATH, and `docker kill --signal=HUP` signals the python manager (PID 1), not haproxy.
 
 ---
 

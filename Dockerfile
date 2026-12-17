@@ -172,7 +172,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-haproxy-supervisor.py \
  && python3 /haproxy/scripts/test-haproxy-supervisor-relaunch.py \
  && python3 /haproxy/scripts/test-config-rollback.py \
- && python3 /haproxy/scripts/test-master-reload.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-master-reload.py \
  && python3 /haproxy/scripts/test-cert-write-safety.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
  && python3 /haproxy/scripts/test-waf-body-inspection.py \

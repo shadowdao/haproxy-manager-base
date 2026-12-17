@@ -888,8 +888,8 @@ def spawn_haproxy_master():
 #     waited while another caller's reload was sent AFTER it asked, and was
 #     verified, is coalesced onto that reload (it already loaded this caller's
 #     config, which was written before the call) instead of reloading again;
-#   * success = the answer's final `Success=` line is 1 (when present) and it
-#     has "Loading success.", AND `show proc` shows the master reload counter
+#   * success = the answer's `Success=` header (its first line) is 1 (when
+#     present) and it has "Loading success.", AND `show proc` shows the master reload counter
 #     increased (or a new master) and a worker pid that was not there before.
 #     An unparsable `show proc` cannot verify: that falls back to the body,
 #     logged at ERROR, and the result says verified='body-only' (callers must
@@ -901,10 +901,11 @@ def spawn_haproxy_master():
 #     retried and is reported with load_failed=True so reload_haproxy_safely()
 #     can roll the config back; anything else unverified is load_failed=False;
 #   * never raises: every failure comes back as ReloadResult(ok=False);
-#   * bounded: a caller waits at most `lock_wait` for the lock (default: the
-#     holder's worst case, _reload_holder_worst_case()); API handlers pass a
-#     short HAPROXY_RELOAD_API_LOCK_WAIT so a hung master cannot pin every
-#     gunicorn thread (and /health with them).
+#   * bounded: `lock_wait` is a REQUIRED keyword argument; API handlers pass
+#     HAPROXY_RELOAD_API_LOCK_WAIT (or less) so a hung master cannot pin every
+#     gunicorn thread (and /health with them). lock_wait=None (non-HTTP
+#     callers only) = HAPROXY_RELOAD_LOCK_WAIT, else the holder's worst case
+#     (_reload_holder_worst_case()) + 5 s.
 #
 # HAPROXY_MASTER_SOCKET must name the same socket as the `-S` of
 # spawn_haproxy_master() and scripts/haproxy-supervisor.sh (both
@@ -946,8 +947,16 @@ HAPROXY_RELOAD_RETRY_WAIT = _env_positive_seconds('HAPROXY_RELOAD_RETRY_WAIT', 2
 # How long a caller waits for another caller's reload to finish. Unset = the
 # holder's worst case (_reload_holder_worst_case()), so a waiter never gives
 # up on a holder that is still legitimately working.
-HAPROXY_RELOAD_LOCK_WAIT = (_env_positive_seconds('HAPROXY_RELOAD_LOCK_WAIT', 1)
-                            if os.environ.get('HAPROXY_RELOAD_LOCK_WAIT') else None)
+def _env_optional_seconds(name):
+    """Positive float from the env, or None when unset/invalid (= default)."""
+    try:
+        value = float(os.environ.get(name, ''))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+HAPROXY_RELOAD_LOCK_WAIT = _env_optional_seconds('HAPROXY_RELOAD_LOCK_WAIT')
 # Lock wait for HTTP API handlers: short, so a hung master cannot pin every
 # gunicorn thread. A waiter that gives up reports "reload not sent".
 HAPROXY_RELOAD_API_LOCK_WAIT = _env_positive_seconds('HAPROXY_RELOAD_API_LOCK_WAIT', 30)
@@ -1127,18 +1136,24 @@ def _show_proc_settled(tries=_SHOW_PROC_TRIES, pause=_SHOW_PROC_PAUSE):
 def classify_reload_answer(returncode, body, error=''):
     """('ok'|'load_failed'|'rejected', reason) for one `reload` answer."""
     text = body or ''
-    # HAProxy >= 2.7 states the outcome in a `Success=N` line; the LAST one is
-    # authoritative over any marker text earlier in the answer (a stale
-    # "Fatal errors found" quoted before `Success=1` is not a refusal).
-    status = _RELOAD_STATUS_RE.findall(text)
+    # HAProxy >= 2.7 states the outcome in a `Success=N` HEADER line (the
+    # first line, then `--`, then the startup log). That first status line is
+    # authoritative over marker text in the log below it (a stale "Fatal
+    # errors found" logged under `Success=1` is not a refusal), and with a
+    # status line we always return here: Success=1 that cannot be confirmed
+    # is 'rejected' (retry, never a rollback). Same as the shell twin
+    # _haproxy_reload_verdict.
+    status = _RELOAD_STATUS_RE.search(text)
     if status:
-        if status[-1] == '0':
+        if status.group(1) == '0':
             return 'load_failed', 'HAProxy answered Success=0 (configuration refused)'
         if returncode == 0 and _RELOAD_SUCCESS_MARKER in text:
             return 'ok', 'Success=1, Loading success.'
-        if returncode == 0:
-            return 'rejected', 'Success=1 but no "Loading success." in the answer'
-    elif any(marker in text for marker in _RELOAD_LOAD_FAILURE_MARKERS):
+        if returncode != 0:
+            return 'rejected', ('Success=1 but socat %s'
+                                % ('timed out' if returncode is None else 'exited %s' % returncode))
+        return 'rejected', 'Success=1 but no "Loading success." in the answer'
+    if any(marker in text for marker in _RELOAD_LOAD_FAILURE_MARKERS):
         return 'load_failed', 'HAProxy refused to load the configuration'
     if '[ALERT]' in text and _RELOAD_SUCCESS_MARKER not in text:
         return 'load_failed', 'HAProxy printed [ALERT] and no "Loading success."'
@@ -1273,10 +1288,16 @@ def _master_reload_locked(timeout, verify_seconds, attempts, retry_wait):
     return ReloadResult(False, msg, body=body, attempts=attempts), None
 
 
-def master_reload(timeout=None, verify_seconds=None, attempts=2, retry_wait=None,
-                  lock_wait=None):
+def master_reload(*, lock_wait, timeout=None, verify_seconds=None, attempts=2,
+                  retry_wait=None):
     """Send `reload` to the master CLI and VERIFY it. Returns ReloadResult;
-    never raises. See the block comment above for the contract."""
+    never raises. See the block comment above for the contract.
+
+    lock_wait is REQUIRED (keyword-only) so no caller can forget to bound how
+    long it waits for another reload: API handlers pass
+    HAPROXY_RELOAD_API_LOCK_WAIT or less. None means "as long as a holder can
+    take" (HAPROXY_RELOAD_LOCK_WAIT, else the holder's worst case + 5 s) and
+    is only for callers that are not serving an HTTP request."""
     timeout = HAPROXY_RELOAD_TIMEOUT if timeout is None else timeout
     verify_seconds = HAPROXY_RELOAD_VERIFY_SECONDS if verify_seconds is None else verify_seconds
     retry_wait = HAPROXY_RELOAD_RETRY_WAIT if retry_wait is None else retry_wait

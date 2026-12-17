@@ -102,6 +102,22 @@ FAILURE_BODY = ('Success=0\n--\n'
                 '[WARNING]  (1) : Failed to load worker ({pid}) exited with code 1 (Exit)\n\n')
 BUSY_BODY = 'Another reload is still in progress.\n'
 
+# (socat rc, answer, verdict) -- shared by the Python and shell authority tests.
+_STALE = SUCCESS_BODY.format(pid=7, old=6).replace(
+    '--\n', '--\n[ALERT]    (6) : config : Fatal errors found in configuration.\n', 1)
+AUTHORITY_CASES = (
+    (0, SUCCESS_BODY.format(pid=7, old=6), 'ok'),
+    (0, _STALE, 'ok'),                               # stale marker under Success=1
+    (0, FAILURE_BODY.format(pid=7), 'load_failed'),
+    (0, 'Success=0\n--\nSuccess=1\n[NOTICE] (1) : Loading success.\n', 'load_failed'),
+    (0, 'Success=1\n--\n', 'rejected'),
+    (1, 'Success=1\n--\n[ALERT] x\n', 'rejected'),  # rc!=0: retry, never roll back
+    (1, SUCCESS_BODY.format(pid=7, old=6), 'rejected'),
+    (0, BUSY_BODY, 'rejected'),
+    (0, '', 'rejected'),
+    (0, '[ALERT] x\nFatal errors found in configuration.\n', 'load_failed'),
+)
+
 
 class FakeMaster:
     """A fake HAProxy master CLI on a UNIX socket.
@@ -307,6 +323,7 @@ class MasterFixture(unittest.TestCase):
         self.assertTrue(hasattr(hm, 'master_reload'),
                         'haproxy_manager has no master_reload(): every reload is '
                         'still judged by socat\'s exit status')
+        kw.setdefault('lock_wait', 30)
         return hm.master_reload(**kw)
 
 
@@ -457,7 +474,7 @@ class TestMasterReload(MasterFixture):
             fh = logging.FileHandler
             logging.FileHandler = lambda fn, *a, **k: fh(os.path.join(sys.argv[2], os.path.basename(fn)), *a, **k)
             import haproxy_manager as hm
-            r = hm.master_reload()
+            r = hm.master_reload(lock_wait=60)
             print(json.dumps({"ok": r.ok, "verified": r.verified}))
         ''')
         procs = [subprocess.Popen([sys.executable, '-c', runner, MODULE_DIR, self.tmp],
@@ -498,18 +515,28 @@ class TestMasterReload(MasterFixture):
         self.assertEqual(self.reload().verified, 'show-proc')
         self.assertEqual(m.reloads_received, 2)
 
-    def test_final_success_line_is_authoritative(self):
-        """A stale marker quoted before `Success=1` must not become a
-        load failure (and a rollback)."""
+    def test_success_header_is_authoritative(self):
+        """The `Success=N` header (first line of a real answer) decides; a
+        stale marker logged under `Success=1` is not a refusal, and an
+        unconfirmed Success=1 is 'rejected' (retry), never 'load_failed'
+        (rollback). Same table as the shell test."""
         c = hm.classify_reload_answer
-        stale = ('[ALERT] earlier: Fatal errors found in configuration.\n'
-                 + SUCCESS_BODY.format(pid=7, old=6))
-        self.assertEqual(c(0, stale)[0], 'ok')
-        self.assertEqual(c(0, FAILURE_BODY.format(pid=7))[0], 'load_failed')
-        self.assertEqual(c(0, 'Success=1\n--\n[NOTICE] (1) : Loading success.\n'
-                              'Success=0\n')[0], 'load_failed')
-        self.assertEqual(c(0, 'Success=1\n--\n')[0], 'rejected')
-        self.assertEqual(c(0, BUSY_BODY)[0], 'rejected')
+        for rc, body, want in AUTHORITY_CASES:
+            self.assertEqual(c(rc, body)[0], want, (rc, body))
+
+    def test_lock_wait_is_required(self):
+        with self.assertRaises(TypeError):
+            hm.master_reload()
+        with self.assertRaises(TypeError):
+            hm.master_reload(30)
+
+    def test_invalid_lock_wait_env_means_holder_worst_case(self):
+        for value in ('abc', '', '0', '-3'):
+            os.environ['HAPROXY_RELOAD_LOCK_WAIT'] = value
+            self.assertIsNone(hm._env_optional_seconds('HAPROXY_RELOAD_LOCK_WAIT'), value)
+        os.environ['HAPROXY_RELOAD_LOCK_WAIT'] = '.5'
+        self.assertEqual(hm._env_optional_seconds('HAPROXY_RELOAD_LOCK_WAIT'), 0.5)
+        os.environ.pop('HAPROXY_RELOAD_LOCK_WAIT')
 
     def test_lock_wait_is_bounded_and_reported(self):
         """A caller that cannot get the lock gives up after lock_wait and says
@@ -549,7 +576,12 @@ class TestMasterReload(MasterFixture):
         calls = re.findall(r'master_reload\(([^)]*)\)', code)
         self.assertTrue(calls)
         for args in calls:
-            self.assertIn('lock_wait=', args, 'unbounded master_reload(%s) in an API path' % args)
+            self.assertRegex(args, r'lock_wait=(?!None\b)\S',
+                             'unbounded master_reload(%s) in an API path' % args)
+        # No aliasing (`f = master_reload` / functools.partial(master_reload))
+        # that would hide a call from the check above.
+        self.assertEqual(re.findall(r'(?<!\w)master_reload\b(?!\()', code), [],
+                         'master_reload referenced other than as a direct call')
         self.assertEqual(len(re.findall(r'master_reload\(attempts=1, lock_wait=10\)', src)), 2,
                          'IP block/unblock must try once with a short lock wait')
 
@@ -699,15 +731,12 @@ class TestShellReloadHelper(MasterFixture):
         self.assertNotEqual(rc, 0, out)
         self.assertLess(time.monotonic() - t0, 6, 'sub-second verify window rounded up/ignored')
 
-    def test_final_success_line_is_authoritative(self):
-        script = '. "$1"; _haproxy_reload_verdict "$2" 0'
-        stale = ('[ALERT] earlier: Fatal errors found in configuration.\n'
-                 + SUCCESS_BODY.format(pid=7, old=6))
-        for body, want in ((stale, 'ok'), (FAILURE_BODY.format(pid=7), 'load_failed'),
-                           (BUSY_BODY, 'rejected'), ('Success=1\n--\n', 'rejected')):
-            out = subprocess.run(['bash', '-c', script, '_', LIB, body],
+    def test_success_header_is_authoritative(self):
+        script = '. "$1"; _haproxy_reload_verdict "$2" "$3"'
+        for rc, body, want in AUTHORITY_CASES:
+            out = subprocess.run(['bash', '-c', script, '_', LIB, body, str(rc)],
                                  capture_output=True, text=True).stdout.strip()
-            self.assertEqual(out, want, body)
+            self.assertEqual(out, want, (rc, body))
 
     def test_killed_script_does_not_leave_socat_holding_the_lock(self):
         self.start_master(hold=3)
@@ -723,6 +752,24 @@ class TestShellReloadHelper(MasterFixture):
         free = subprocess.run(['flock', '-n', self.lock, 'true'])
         self.assertEqual(free.returncode, 0,
                          'the reload lock is still held after the script was killed')
+
+    def test_killed_during_pre_reload_show_proc_releases_the_lock(self):
+        """Two levels: `pre=$(_haproxy_show_proc_summary)` is a subshell that
+        runs its own `$(... socat)`; neither may keep the lock fd."""
+        self.start_master(show_proc_delay=3)
+        p = subprocess.Popen(['bash', '-c', '. "$1"; haproxy_master_reload', '_', LIB],
+                             env=dict(os.environ, LOG_FILE=os.devnull),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and 'show proc' not in self.master.commands:
+            time.sleep(0.05)
+        self.assertIn('show proc', self.master.commands, 'show proc never sent')
+        p.kill()                      # socat is still waiting on the 3 s answer
+        p.wait()
+        free = subprocess.run(['flock', '-n', self.lock, 'true'])
+        self.assertEqual(free.returncode, 0,
+                         'a subshell of the killed script still holds the reload lock')
+        self.assertEqual(self.master.reloads_received, 0)
 
     def test_symlinked_lock_is_not_followed(self):
         target = os.path.join(self.tmp, 'victim')
@@ -768,13 +815,18 @@ class TestNoUncheckedReloads(unittest.TestCase):
 HAPROXY = shutil.which('haproxy')
 
 
-@unittest.skipUnless(HAPROXY, 'haproxy binary not installed (runs in the image build)')
 class TestRealMaster(MasterFixture):
     """The same contract against a REAL `haproxy -W -db -S` master, so a
     HAProxy bump that changes the `show proc` / reload answer format fails the
     image build instead of silently degrading every reload to body-only."""
 
     def setUp(self):
+        if not HAPROXY:
+            # The image build sets REQUIRE_REAL_HAPROXY=1: there a missing or
+            # PATH-hidden haproxy must FAIL, or this guard silently vanishes.
+            if os.environ.get('REQUIRE_REAL_HAPROXY') == '1':
+                self.fail('REQUIRE_REAL_HAPROXY=1 but no haproxy binary on PATH')
+            self.skipTest('haproxy binary not installed (runs in the image build)')
         super().setUp()
         import socket as _socket
         s = _socket.socket()
@@ -791,11 +843,12 @@ class TestRealMaster(MasterFixture):
         self.addCleanup(self._stop)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if hm.master_show_proc() is not None:
+            p = hm.master_show_proc()
+            if p is not None and p.workers:
                 break
             time.sleep(0.1)
         else:
-            self.fail('real haproxy master never answered show proc')
+            self.fail('real haproxy master never showed a worker in show proc')
 
     def _stop(self):
         import signal

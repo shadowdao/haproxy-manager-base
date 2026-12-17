@@ -209,7 +209,7 @@ renewal, IP block/unblock, and `renew-certificates.sh` / `sync-certificates.sh`)
 is **verified**. Before 2026.12.2 a reload HAProxy rejected was reported as
 success, because socat exits 0 either way.
 
-* **Success** means HAProxy answered `Loading success.` (final `Success=1`)
+* **Success** means HAProxy answered `Loading success.` (`Success=1` header)
   AND its master `show proc` shows a new worker. Two weaker outcomes also
   return success: *coalesced* (another caller's verified reload, sent after
   this request, already loaded the change) and *body-only* (HAProxy said
