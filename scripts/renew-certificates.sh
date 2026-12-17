@@ -114,10 +114,10 @@ if [ $UPDATED -gt 0 ] || [ "$RETIRED_EXPIRED" -gt 0 ]; then
         exit 1
     fi
 
-    if echo "reload" | socat stdio /tmp/haproxy-cli 2>/dev/null; then
-        log_info "HAProxy reloaded successfully"
-    else
-        log_error "Failed to reload HAProxy"
+    # Verified reload (cert-publish-lib.sh): socat's exit status is 0 even when
+    # the master rejects the reload, so it proves nothing.
+    if ! haproxy_master_reload; then
+        log_error "Failed to reload HAProxy - the new certificates are NOT being served"
         exit 1
     fi
 fi

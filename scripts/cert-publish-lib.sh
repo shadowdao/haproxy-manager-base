@@ -450,3 +450,142 @@ haproxy_config_ok() {
     log_error "haproxy -c -f $cfg failed (exit $rc): $out"
     return 1
 }
+
+# haproxy_master_reload
+#
+# Reload HAProxy over the master CLI and VERIFY it. Shell twin of
+# master_reload() in haproxy_manager.py (read the block comment there for the
+# incident and the measured HAProxy 3.2 answers); same lock file, same rules:
+#   * never trust socat's exit status: the master answers a rejected reload in
+#     the BODY and socat still exits 0. Success needs "Loading success." in the
+#     answer AND `show proc` showing the master reload counter increased (or a
+#     new master) and a worker pid that was not there before;
+#   * read the answer with `socat -t`: the default 0.5 s gives up before a
+#     slow reload answers (MEASURED: empty body, exit 0);
+#   * "Success=0" / "Loading failure" / [ALERT] without success = the config was
+#     refused: fail at once, no retry;
+#   * anything else unverified (busy, refused connection, empty answer, a
+#     "success" with no new worker) is retried once, then fails;
+#   * an unparsable `show proc` falls back to the body, with a loud warning.
+# Serialized with the Python side through flock(1) on $HAPROXY_RELOAD_LOCK.
+# Returns 0 only when the reload is verified (or body-only, warned); otherwise
+# logs why and returns 1.
+#
+# Optional env (defaults match the Python side): HAPROXY_MASTER_SOCKET
+# (/tmp/haproxy-cli), HAPROXY_RELOAD_LOCK (/tmp/haproxy-reload.lock),
+# HAPROXY_RELOAD_TIMEOUT (60), HAPROXY_RELOAD_VERIFY_SECONDS (10),
+# HAPROXY_RELOAD_RETRY_WAIT (2), HAPROXY_RELOAD_LOCK_WAIT (180).
+
+# _haproxy_show_proc_summary: one line "MASTERPID RELOADS FAILED W1,W2 O1,O2"
+# (workers / old workers, "-" when empty, FAILED "-" when not shown), or
+# nothing when `show proc` cannot be read or parsed.
+_haproxy_show_proc_summary() {
+    local sock="${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}" out
+    out="$(printf 'show proc\n' | socat -t 5 stdio "$sock" 2>/dev/null)" || return 0
+    printf '%s\n' "$out" | awk '
+        BEGIN { col = 3; sec = "" }
+        # Columns are the <...> names ("<relative PID>" is one column).
+        /^#<PID>/ { n = 0; for (i = 1; i <= NF; i++) { if ($i ~ /^#?</) n++; if ($i == "<reloads>") col = n }; next }
+        /^#/ {
+            l = tolower($0); sub(/^#[ \t]*/, "", l)
+            if (l ~ /^old workers/) sec = "old"; else if (l ~ /^workers/) sec = "w"; else sec = "other"
+            next
+        }
+        $1 ~ /^[0-9]+$/ && $2 == "master" {
+            if ($col !~ /^[0-9]+$/) { bad = 1; next }
+            mp = $1; rl = $col; fl = "-"
+            if (match($0, /\[failed: *[0-9]+\]/)) { f = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", f); fl = f }
+            next
+        }
+        $1 ~ /^[0-9]+$/ && $2 == "worker" {
+            if (sec == "old") o = o (o == "" ? "" : ",") $1
+            else if (sec == "w" || sec == "") w = w (w == "" ? "" : ",") $1
+        }
+        END {
+            if (bad || mp == "") exit
+            print mp, rl, fl, (w == "" ? "-" : w), (o == "" ? "-" : o)
+        }'
+}
+
+# _haproxy_reload_new_worker PRE POST -> prints the new worker pid(s), returns
+# 0 when POST shows a counted reload (or a new master) and a new worker.
+_haproxy_reload_new_worker() {
+    local pre="$1" post="$2" pre_mp pre_rl _f pre_w pre_o mp rl _f2 w _o pid new=""
+    read -r pre_mp pre_rl _f pre_w pre_o <<<"$pre"
+    read -r mp rl _f2 w _o <<<"$post"
+    [ -n "$mp" ] || return 1
+    if [ "$mp" = "$pre_mp" ] && [ "$rl" -le "$pre_rl" ]; then
+        return 1
+    fi
+    for pid in ${w//,/ }; do
+        [ "$pid" = "-" ] && continue
+        case ",$pre_w,$pre_o," in *",$pid,"*) ;; *) new="$new $pid" ;; esac
+    done
+    [ -n "$new" ] || return 1
+    echo "$new"
+}
+
+_haproxy_master_reload_locked() {
+    local sock="${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}"
+    local timeout="${HAPROXY_RELOAD_TIMEOUT:-60}"
+    local verify="${HAPROXY_RELOAD_VERIFY_SECONDS:-10}"
+    local retry_wait="${HAPROXY_RELOAD_RETRY_WAIT:-2}"
+    local attempt pre post body rc deadline new notes=""
+
+    for attempt in 1 2; do
+        pre="$(_haproxy_show_proc_summary)"
+        body="$(printf 'reload\n' | socat -t "$timeout" stdio "$sock" 2>&1)"
+        rc=$?
+        if printf '%s' "$body" | grep -qE 'Success=0|Loading failure|Fatal errors found|Failed to load worker' \
+           || { printf '%s' "$body" | grep -qF '[ALERT]' && ! printf '%s' "$body" | grep -qF 'Loading success'; }; then
+            log_error "HAProxy rejected the reload (config refused): $(printf '%s' "$body" | tail -n 20 | tr '\n' ' ')"
+            return 1
+        fi
+        if [ $rc -eq 0 ] && printf '%s' "$body" | grep -qF 'Loading success'; then
+            if [ -z "$pre" ]; then
+                log_warn "HAProxy answered 'Loading success.' but 'show proc' on $sock could not be read, so the new worker could NOT be verified (body-only)"
+                return 0
+            fi
+            deadline=$(( $(date +%s) + ${verify%.*} ))
+            while :; do
+                post="$(_haproxy_show_proc_summary)"
+                if new="$(_haproxy_reload_new_worker "$pre" "$post")"; then
+                    log_info "HAProxy reloaded successfully (verified: show proc before [$pre] after [$post], new worker(s):$new)"
+                    return 0
+                fi
+                [ "$(date +%s)" -ge "$deadline" ] && break
+                sleep 0.2
+            done
+            notes="$notes attempt $attempt: 'Loading success.' but no new worker within ${verify}s (before [$pre] after [$post]);"
+        elif [ $rc -ne 0 ]; then
+            notes="$notes attempt $attempt: socat exit $rc: $(printf '%s' "$body" | tail -n 3 | tr '\n' ' ');"
+        elif [ -z "$body" ]; then
+            notes="$notes attempt $attempt: empty answer;"
+        else
+            notes="$notes attempt $attempt: no 'Loading success.' in answer: $(printf '%s' "$body" | head -c 300 | tr '\n' ' ');"
+        fi
+        [ "$attempt" -lt 2 ] && sleep "$retry_wait"
+    done
+    log_error "HAProxy reload NOT verified after 2 attempts; HAProxy may still be serving the previous configuration:$notes"
+    return 1
+}
+
+haproxy_master_reload() {
+    local lock="${HAPROXY_RELOAD_LOCK:-/tmp/haproxy-reload.lock}"
+    local lock_wait="${HAPROXY_RELOAD_LOCK_WAIT:-180}"
+    local fd rc
+
+    if command -v flock >/dev/null 2>&1 && { : >>"$lock"; } 2>/dev/null && exec {fd}>>"$lock"; then
+        if ! flock -w "${lock_wait%.*}" "$fd"; then
+            exec {fd}>&-
+            log_error "HAProxy reload not attempted: reload lock $lock still held after ${lock_wait}s"
+            return 1
+        fi
+        _haproxy_master_reload_locked
+        rc=$?
+        exec {fd}>&-
+        return $rc
+    fi
+    log_warn "reload lock $lock unavailable (no flock or not writable) - reloading without serialization"
+    _haproxy_master_reload_locked
+}

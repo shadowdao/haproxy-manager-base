@@ -204,6 +204,15 @@ Authorization: Bearer your-api-key
 }
 ```
 
+Since 2026.12.2 every reload (this endpoint, config regeneration, certificate
+renewal, IP block/unblock, and `renew-certificates.sh` / `sync-certificates.sh`)
+is **verified**: `success` means HAProxy answered `Loading success.` AND its
+master `show proc` shows a new worker. A reload HAProxy rejects, does not
+answer, or never acts on is retried once and then reported as
+`{"status": "failed", "error": "..."}` (HTTP 500); before 2026.12.2 these were
+reported as success because socat exits 0 either way. Reloads are serialized
+across processes with a lock file (`HAPROXY_RELOAD_LOCK`).
+
 ## New Certificate Management Endpoints
 
 ### Request Certificate Generation
@@ -381,6 +390,11 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
 | `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
+| `HAPROXY_RELOAD_TIMEOUT` | Seconds to wait for HAProxy's answer to `reload` (it answers once the new worker has loaded or failed) | 60 |
+| `HAPROXY_RELOAD_VERIFY_SECONDS` | Seconds to poll the master's `show proc` for the new worker after a success answer | 10 |
+| `HAPROXY_RELOAD_RETRY_WAIT` | Pause before the single retry of an unverified reload | 2 |
+| `HAPROXY_RELOAD_LOCK` / `HAPROXY_RELOAD_LOCK_WAIT` | Lock file serializing reloads across processes / max seconds to wait for it | `/tmp/haproxy-reload.lock` / 180 |
+| `HAPROXY_MASTER_SOCKET` | HAProxy master CLI socket used for reloads | `/tmp/haproxy-cli` |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
 
 ## Non-WHP deployments (standalone edges)
