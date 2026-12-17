@@ -457,31 +457,77 @@ haproxy_config_ok() {
 # master_reload() in haproxy_manager.py (read the block comment there for the
 # incident and the measured HAProxy 3.2 answers); same lock file, same rules:
 #   * never trust socat's exit status: the master answers a rejected reload in
-#     the BODY and socat still exits 0. Success needs "Loading success." in the
-#     answer AND `show proc` showing the master reload counter increased (or a
-#     new master) and a worker pid that was not there before;
+#     the BODY and socat still exits 0. Success needs the answer's final
+#     `Success=` line to be 1 (when present) and "Loading success.", AND
+#     `show proc` showing the master reload counter increased (or a new master)
+#     and a worker pid that was not there before;
 #   * read the answer with `socat -t`: the default 0.5 s gives up before a
 #     slow reload answers (MEASURED: empty body, exit 0);
-#   * "Success=0" / "Loading failure" / [ALERT] without success = the config was
-#     refused: fail at once, no retry;
+#   * a final `Success=0` (or, without a Success line, "Loading failure" /
+#     "Fatal errors found" / [ALERT] without success) = the config was refused:
+#     fail at once, no retry;
 #   * anything else unverified (busy, refused connection, empty answer, a
 #     "success" with no new worker) is retried once, then fails;
-#   * an unparsable `show proc` falls back to the body, with a loud warning.
-# Serialized with the Python side through flock(1) on $HAPROXY_RELOAD_LOCK.
-# Returns 0 only when the reload is verified (or body-only, warned); otherwise
-# logs why and returns 1.
+#   * an unparsable `show proc` falls back to the body, logged as an ERROR
+#     (returns 0: HAProxy itself said "Loading success.").
+# Serialized with the Python side through flock(1) on the same lock file
+# (default /run/haproxy-reload.lock, /tmp/haproxy-reload.lock when /run is not
+# writable; a symlink there is refused, like Python's O_NOFOLLOW). The lock fd
+# is closed in the subshells that run socat, so a killed script cannot leave
+# a child holding it.
+# Returns 0 only when the reload is verified (or body-only); otherwise logs why
+# and returns 1.
 #
 # Optional env (defaults match the Python side): HAPROXY_MASTER_SOCKET
-# (/tmp/haproxy-cli), HAPROXY_RELOAD_LOCK (/tmp/haproxy-reload.lock),
-# HAPROXY_RELOAD_TIMEOUT (60), HAPROXY_RELOAD_VERIFY_SECONDS (10),
-# HAPROXY_RELOAD_RETRY_WAIT (2), HAPROXY_RELOAD_LOCK_WAIT (180).
+# (/tmp/haproxy-cli; must be the -S path HAProxy was started with),
+# HAPROXY_RELOAD_LOCK, HAPROXY_RELOAD_TIMEOUT (60),
+# HAPROXY_RELOAD_VERIFY_SECONDS (10), HAPROXY_RELOAD_RETRY_WAIT (2),
+# HAPROXY_RELOAD_LOCK_WAIT (default: the holder's worst case, as in Python).
+# Non-numeric / non-positive values fall back to the default; ".5" is read as
+# 0.5.
+
+# _hmr_seconds VALUE DEFAULT -> a positive decimal number of seconds.
+_hmr_seconds() {
+    local v="$1"
+    case "$v" in .[0-9]*) v="0$v" ;; esac
+    if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v x="$v" 'BEGIN { exit !(x > 0) }'; then
+        echo "$v"
+    else
+        echo "$2"
+    fi
+}
+
+_hmr_now_ms() {
+    local t
+    t="$(date +%s%3N)"
+    case "$t" in *N*|'') echo $(( $(date +%s) * 1000 )) ;; *) echo "$t" ;; esac
+}
+
+# Close the reload-lock fd in the CURRENT (sub)shell. Called first inside every
+# $(...) that runs socat, so neither that subshell nor socat holds the lock if
+# this script is killed mid-reload. Never call it outside a subshell.
+_hmr_drop_lock_fd() {
+    if [ -n "${_HMR_LOCK_FD:-}" ]; then
+        exec {_HMR_LOCK_FD}>&-
+    fi
+}
+
+_hmr_lock_path() {
+    if [ -n "${HAPROXY_RELOAD_LOCK:-}" ]; then
+        echo "$HAPROXY_RELOAD_LOCK"
+    elif [ -d /run ] && [ -w /run ]; then
+        echo /run/haproxy-reload.lock
+    else
+        echo /tmp/haproxy-reload.lock
+    fi
+}
 
 # _haproxy_show_proc_summary: one line "MASTERPID RELOADS FAILED W1,W2 O1,O2"
 # (workers / old workers, "-" when empty, FAILED "-" when not shown), or
 # nothing when `show proc` cannot be read or parsed.
 _haproxy_show_proc_summary() {
     local sock="${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}" out
-    out="$(printf 'show proc\n' | socat -t 5 stdio "$sock" 2>/dev/null)" || return 0
+    out="$(_hmr_drop_lock_fd; printf 'show proc\n' | socat -t 3 stdio "$sock" 2>/dev/null)" || return 0
     printf '%s\n' "$out" | awk '
         BEGIN { col = 3; sec = "" }
         # Columns are the <...> names ("<relative PID>" is one column).
@@ -525,39 +571,58 @@ _haproxy_reload_new_worker() {
     echo "$new"
 }
 
+# _haproxy_reload_verdict BODY RC -> prints ok | load_failed | rejected
+_haproxy_reload_verdict() {
+    local body="$1" rc="$2" last
+    last="$(printf '%s\n' "$body" | sed -n 's/^[[:space:]]*Success=\([0-9][0-9]*\)[[:space:]]*$/\1/p' | tail -n 1)"
+    if [ -n "$last" ]; then
+        # The final Success= line is authoritative over earlier marker text.
+        if [ "$last" = 0 ]; then echo load_failed; return; fi
+        if [ "$rc" -eq 0 ] && printf '%s' "$body" | grep -qF 'Loading success'; then echo ok; return; fi
+        echo rejected; return
+    fi
+    if printf '%s' "$body" | grep -qE 'Loading failure|Fatal errors found|Failed to load worker' \
+       || { printf '%s' "$body" | grep -qF '[ALERT]' && ! printf '%s' "$body" | grep -qF 'Loading success'; }; then
+        echo load_failed; return
+    fi
+    if [ "$rc" -eq 0 ] && printf '%s' "$body" | grep -qF 'Loading success'; then echo ok; return; fi
+    echo rejected
+}
+
 _haproxy_master_reload_locked() {
     local sock="${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}"
-    local timeout="${HAPROXY_RELOAD_TIMEOUT:-60}"
-    local verify="${HAPROXY_RELOAD_VERIFY_SECONDS:-10}"
-    local retry_wait="${HAPROXY_RELOAD_RETRY_WAIT:-2}"
-    local attempt pre post body rc deadline new notes=""
+    local timeout verify retry_wait
+    timeout="$(_hmr_seconds "${HAPROXY_RELOAD_TIMEOUT:-}" 60)"
+    verify="$(_hmr_seconds "${HAPROXY_RELOAD_VERIFY_SECONDS:-}" 10)"
+    retry_wait="$(_hmr_seconds "${HAPROXY_RELOAD_RETRY_WAIT:-}" 2)"
+    local attempt pre post body rc deadline_ms new verdict notes=""
 
     for attempt in 1 2; do
         pre="$(_haproxy_show_proc_summary)"
-        body="$(printf 'reload\n' | socat -t "$timeout" stdio "$sock" 2>&1)"
+        body="$(_hmr_drop_lock_fd; printf 'reload\n' | socat -t "$timeout" stdio "$sock" 2>&1)"
         rc=$?
-        if printf '%s' "$body" | grep -qE 'Success=0|Loading failure|Fatal errors found|Failed to load worker' \
-           || { printf '%s' "$body" | grep -qF '[ALERT]' && ! printf '%s' "$body" | grep -qF 'Loading success'; }; then
+        verdict="$(_haproxy_reload_verdict "$body" "$rc")"
+        if [ "$verdict" = load_failed ]; then
             log_error "HAProxy rejected the reload (config refused): $(printf '%s' "$body" | tail -n 20 | tr '\n' ' ')"
             return 1
         fi
-        if [ $rc -eq 0 ] && printf '%s' "$body" | grep -qF 'Loading success'; then
+        if [ "$verdict" = ok ]; then
             if [ -z "$pre" ]; then
-                log_warn "HAProxy answered 'Loading success.' but 'show proc' on $sock could not be read, so the new worker could NOT be verified (body-only)"
+                log_error "HAProxy answered 'Loading success.' but 'show proc' on $sock could not be read, so the new worker could NOT be verified (body-only)"
                 return 0
             fi
-            deadline=$(( $(date +%s) + ${verify%.*} ))
+            deadline_ms=$(( $(_hmr_now_ms) + $(awk -v v="$verify" 'BEGIN { printf "%d", v * 1000 }') ))
             while :; do
                 post="$(_haproxy_show_proc_summary)"
                 if new="$(_haproxy_reload_new_worker "$pre" "$post")"; then
                     log_info "HAProxy reloaded successfully (verified: show proc before [$pre] after [$post], new worker(s):$new)"
                     return 0
                 fi
-                [ "$(date +%s)" -ge "$deadline" ] && break
+                [ "$(_hmr_now_ms)" -ge "$deadline_ms" ] && break
                 sleep 0.2
             done
             notes="$notes attempt $attempt: 'Loading success.' but no new worker within ${verify}s (before [$pre] after [$post]);"
-        elif [ $rc -ne 0 ]; then
+        elif [ "$rc" -ne 0 ]; then
             notes="$notes attempt $attempt: socat exit $rc: $(printf '%s' "$body" | tail -n 3 | tr '\n' ' ');"
         elif [ -z "$body" ]; then
             notes="$notes attempt $attempt: empty answer;"
@@ -571,21 +636,34 @@ _haproxy_master_reload_locked() {
 }
 
 haproxy_master_reload() {
-    local lock="${HAPROXY_RELOAD_LOCK:-/tmp/haproxy-reload.lock}"
-    local lock_wait="${HAPROXY_RELOAD_LOCK_WAIT:-180}"
-    local fd rc
+    local lock lock_wait rc timeout verify retry_wait
+    lock="$(_hmr_lock_path)"
+    timeout="$(_hmr_seconds "${HAPROXY_RELOAD_TIMEOUT:-}" 60)"
+    verify="$(_hmr_seconds "${HAPROXY_RELOAD_VERIFY_SECONDS:-}" 10)"
+    retry_wait="$(_hmr_seconds "${HAPROXY_RELOAD_RETRY_WAIT:-}" 2)"
+    # Default lock wait = the holder's worst case, same formula as Python's
+    # _reload_holder_worst_case() (show proc 3 s + 2 s slack, 3 tries) + 5.
+    lock_wait="$(awk -v t="$timeout" -v v="$verify" -v r="$retry_wait" \
+        'BEGIN { a = 3*5 + 2*0.3 + t + 2 + v + 5 + 0.2; printf "%.1f", 2*a + r + 5 }')"
+    lock_wait="$(_hmr_seconds "${HAPROXY_RELOAD_LOCK_WAIT:-}" "$lock_wait")"
 
-    if command -v flock >/dev/null 2>&1 && { : >>"$lock"; } 2>/dev/null && exec {fd}>>"$lock"; then
-        if ! flock -w "${lock_wait%.*}" "$fd"; then
-            exec {fd}>&-
-            log_error "HAProxy reload not attempted: reload lock $lock still held after ${lock_wait}s"
+    if [ -L "$lock" ]; then
+        log_error "reload lock $lock is a symlink - refusing to open it; reloading without serialization"
+    elif command -v flock >/dev/null 2>&1 && { : >>"$lock"; } 2>/dev/null \
+         && exec {_HMR_LOCK_FD}>>"$lock"; then
+        if ! flock -w "$lock_wait" "$_HMR_LOCK_FD"; then
+            exec {_HMR_LOCK_FD}>&-
+            unset _HMR_LOCK_FD
+            log_error "HAProxy reload NOT sent: reload lock $lock still held after ${lock_wait}s"
             return 1
         fi
         _haproxy_master_reload_locked
         rc=$?
-        exec {fd}>&-
+        exec {_HMR_LOCK_FD}>&-
+        unset _HMR_LOCK_FD
         return $rc
+    else
+        log_warn "reload lock $lock unavailable (no flock or not writable) - reloading without serialization"
     fi
-    log_warn "reload lock $lock unavailable (no flock or not writable) - reloading without serialization"
     _haproxy_master_reload_locked
 }

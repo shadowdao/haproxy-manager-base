@@ -183,12 +183,12 @@ If your change affects what a visitor sees (block pages, redirects, security res
 ssh root@"$DEPLOY_HOST" '
 docker exec haproxy-manager cp /etc/haproxy/haproxy.cfg /tmp/cfg-bak
 docker exec haproxy-manager sh -c "sed -i \"/http-request send-spoe-group coraza coraza-req/a\\\\    http-request set-var(txn.coraza.action) str(deny) if { req.hdr(x-force-waf-block) -m str yes }\" /etc/haproxy/haproxy.cfg"
-docker exec haproxy-manager sh -c "echo reload | socat stdio /tmp/haproxy-cli" >/dev/null
+docker exec haproxy-manager bash -c ". /haproxy/scripts/cert-publish-lib.sh; haproxy_master_reload"
 sleep 1
 curl -sSk -D - -H "x-force-waf-block: yes" -H "Host: <live-vhost>" "https://localhost/" | head -40
 # revert
 docker exec haproxy-manager cp /tmp/cfg-bak /etc/haproxy/haproxy.cfg
-docker exec haproxy-manager sh -c "echo reload | socat stdio /tmp/haproxy-cli" >/dev/null
+docker exec haproxy-manager bash -c ". /haproxy/scripts/cert-publish-lib.sh; haproxy_master_reload"
 '
 ```
 
@@ -196,7 +196,7 @@ docker exec haproxy-manager sh -c "echo reload | socat stdio /tmp/haproxy-cli" >
 
 **The injection point matters.** Insert AFTER `http-request send-spoe-group coraza coraza-req`, because the SPOE call overwrites `txn.coraza.action` based on the real Coraza verdict — if you inject before it, your override is wiped.
 
-**The reload mechanism matters.** Use `echo reload | socat stdio /tmp/haproxy-cli` — the container is python-based but doesn't have `kill` in PATH, and `docker kill --signal=HUP` signals the python manager (PID 1), not haproxy.
+**The reload mechanism matters.** Use the verified helper `haproxy_master_reload` (as above; it exits non-zero and says why if HAProxy did not load the config) or `curl -s http://127.0.0.1:8000/api/reload` from the host. Never a bare `echo reload | socat stdio /tmp/haproxy-cli`: socat exits 0 even when the master rejects the reload, and with its default 0.5 s timeout a slow reload answers nothing. The container is python-based but doesn't have `kill` in PATH, and `docker kill --signal=HUP` signals the python manager (PID 1), not haproxy.
 
 ---
 
@@ -206,7 +206,7 @@ docker exec haproxy-manager sh -c "echo reload | socat stdio /tmp/haproxy-cli" >
 - **Container recreates but new file is missing inside** — you put the file under `/etc/haproxy/` and the named volume shadows it. See Step 2. Move the file under `/haproxy/` (or another non-volumed path) and rebuild.
 - **HAProxy `lf-file` page renders but CSS is broken / percentages stripped** — literal `%` in the file body must be doubled (`100%%`). HAProxy log-format expansion eats single `%`. See `haproxy-lf-file-percent-escape` memory.
 - **Synthetic test returns 200 from gunicorn instead of the block page** — your test ACL is being overwritten by the SPOE call. Inject after `send-spoe-group`, not before.
-- **`docker exec haproxy-manager kill -HUP 1` fails** — the python-based container doesn't have `kill` in PATH. Use the haproxy admin socket: `echo reload | socat stdio /tmp/haproxy-cli`.
+- **`docker exec haproxy-manager kill -HUP 1` fails** — the python-based container doesn't have `kill` in PATH. Use the verified reload: `docker exec haproxy-manager bash -c '. /haproxy/scripts/cert-publish-lib.sh; haproxy_master_reload'`.
 
 ---
 

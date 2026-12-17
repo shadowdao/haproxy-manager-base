@@ -206,12 +206,27 @@ Authorization: Bearer your-api-key
 
 Since 2026.12.2 every reload (this endpoint, config regeneration, certificate
 renewal, IP block/unblock, and `renew-certificates.sh` / `sync-certificates.sh`)
-is **verified**: `success` means HAProxy answered `Loading success.` AND its
-master `show proc` shows a new worker. A reload HAProxy rejects, does not
-answer, or never acts on is retried once and then reported as
-`{"status": "failed", "error": "..."}` (HTTP 500); before 2026.12.2 these were
-reported as success because socat exits 0 either way. Reloads are serialized
-across processes with a lock file (`HAPROXY_RELOAD_LOCK`).
+is **verified**. Before 2026.12.2 a reload HAProxy rejected was reported as
+success, because socat exits 0 either way.
+
+* **Success** means HAProxy answered `Loading success.` (final `Success=1`)
+  AND its master `show proc` shows a new worker. Two weaker outcomes also
+  return success: *coalesced* (another caller's verified reload, sent after
+  this request, already loaded the change) and *body-only* (HAProxy said
+  `Loading success.` but `show proc` could not be read; logged as an ERROR,
+  and the config is not recorded as the known-good rollback target).
+* **Refused config** (`Success=0` / `[ALERT]`): not retried. Config
+  regeneration rolls back to the last known-good config and reloads it.
+* **Busy, no answer, or a "success" HAProxy never acts on**: retried once, then
+  reported as `{"status": "failed", "error": "..."}` (HTTP 500); the validated
+  config stays on disk and is not rolled back.
+* Reloads are serialized across processes with a lock file
+  (`HAPROXY_RELOAD_LOCK`). API calls wait at most `HAPROXY_RELOAD_API_LOCK_WAIT`
+  (30 s) for another reload to finish, then fail with "reload NOT sent".
+* **Added latency:** a verified reload typically takes 0.1-2 s longer than the
+  old fire-and-forget command. `POST`/`DELETE /api/blocked-ips` now wait for
+  one verified reload attempt (at most 10 s for the lock plus one reload,
+  normally under 2 s) before answering; their response does not depend on it.
 
 ## New Certificate Management Endpoints
 
@@ -393,8 +408,10 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_RELOAD_TIMEOUT` | Seconds to wait for HAProxy's answer to `reload` (it answers once the new worker has loaded or failed) | 60 |
 | `HAPROXY_RELOAD_VERIFY_SECONDS` | Seconds to poll the master's `show proc` for the new worker after a success answer | 10 |
 | `HAPROXY_RELOAD_RETRY_WAIT` | Pause before the single retry of an unverified reload | 2 |
-| `HAPROXY_RELOAD_LOCK` / `HAPROXY_RELOAD_LOCK_WAIT` | Lock file serializing reloads across processes / max seconds to wait for it | `/tmp/haproxy-reload.lock` / 180 |
-| `HAPROXY_MASTER_SOCKET` | HAProxy master CLI socket used for reloads | `/tmp/haproxy-cli` |
+| `HAPROXY_RELOAD_LOCK` | Lock file serializing reloads across processes (Python and the cert scripts) | `/run/haproxy-reload.lock` (`/tmp/...` if `/run` is not writable) |
+| `HAPROXY_RELOAD_LOCK_WAIT` | Max seconds a non-API caller (cert scripts) waits for the lock | the holder's worst case (~190 s with the defaults) |
+| `HAPROXY_RELOAD_API_LOCK_WAIT` | Max seconds an API request waits for the lock (bounded so a hung master cannot tie up every API thread) | 30 |
+| `HAPROXY_MASTER_SOCKET` | Master CLI socket used for reloads. Must be the `-S` path HAProxy is started with (`spawn_haproxy_master()` and `haproxy-supervisor.sh` use `/tmp/haproxy-cli`, as do the other CLI users); test seam, do not change in deployments | `/tmp/haproxy-cli` |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
 
 ## Non-WHP deployments (standalone edges)

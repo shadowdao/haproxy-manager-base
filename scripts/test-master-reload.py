@@ -116,13 +116,14 @@ class FakeMaster:
     """
 
     def __init__(self, path, modes=('success',), worker_delay=0.0,
-                 answer_delay=0.0, show_proc='normal', hold=0.0):
+                 answer_delay=0.0, show_proc='normal', hold=0.0, show_proc_delay=0.0):
         self.path = path
         self.modes = list(modes)
         self.worker_delay = worker_delay
         self.answer_delay = answer_delay
         self.hold = hold                  # time a reload is "in flight"
         self.show_proc_mode = show_proc
+        self.show_proc_delay = show_proc_delay
         self.lock = threading.Lock()
         self.master_pid = 4242
         self.reloads = 15
@@ -160,6 +161,7 @@ class FakeMaster:
         self.server.server_close()
 
     def render_show_proc(self):
+        time.sleep(self.show_proc_delay)
         if self.show_proc_mode == 'garbled':
             return 'garbage that is not a show proc table\n'
         with self.lock:
@@ -415,7 +417,7 @@ class TestMasterReload(MasterFixture):
 
     def test_unparsable_show_proc_falls_back_to_the_body_loudly(self):
         self.start_master(show_proc='garbled')
-        with self.assertLogs('haproxy_manager', level='WARNING') as logs:
+        with self.assertLogs('haproxy_manager', level='ERROR') as logs:
             r = self.reload()
         self.assertTrue(r.ok, r.message)
         self.assertEqual(r.verified, 'body-only')
@@ -474,17 +476,82 @@ class TestMasterReload(MasterFixture):
         self.assertEqual(m.max_inflight, 1, 'reloads from different processes overlapped')
 
     def test_a_waiter_is_coalesced_onto_a_later_verified_reload(self):
-        m = self.start_master(hold=0.5)
-        first = threading.Thread(target=self.reload)
+        """The first caller takes the lock and is still reading `show proc`
+        (0.4 s) when the second asks, so the first caller's reload is SENT
+        after the second asked: the second must ride on it, not reload again."""
+        m = self.start_master(show_proc_delay=0.4)
+        first_result = []
+        first = threading.Thread(target=lambda: first_result.append(self.reload()))
         first.start()
-        time.sleep(0.1)          # first now holds the lock
-        r = self.reload()        # asked while first was in flight
+        time.sleep(0.1)          # first now holds the lock, reload not yet sent
+        r = self.reload()
         first.join(30)
-        self.assertTrue(r.ok)
-        # Either it was coalesced (first's reload was sent after it asked) or it
-        # ran its own; it must never have overlapped.
-        self.assertEqual(m.max_inflight, 1)
-        self.assertIn(r.verified, ('coalesced', 'show-proc'))
+        self.assertTrue(first_result and first_result[0].ok)
+        self.assertEqual(first_result[0].verified, 'show-proc')
+        self.assertTrue(r.ok, r.message)
+        self.assertEqual(r.verified, 'coalesced')
+        self.assertEqual(m.reloads_received, 1)
+
+    def test_a_reload_sent_before_the_request_is_not_coalesced(self):
+        m = self.start_master()
+        self.assertEqual(self.reload().verified, 'show-proc')
+        self.assertEqual(self.reload().verified, 'show-proc')
+        self.assertEqual(m.reloads_received, 2)
+
+    def test_final_success_line_is_authoritative(self):
+        """A stale marker quoted before `Success=1` must not become a
+        load failure (and a rollback)."""
+        c = hm.classify_reload_answer
+        stale = ('[ALERT] earlier: Fatal errors found in configuration.\n'
+                 + SUCCESS_BODY.format(pid=7, old=6))
+        self.assertEqual(c(0, stale)[0], 'ok')
+        self.assertEqual(c(0, FAILURE_BODY.format(pid=7))[0], 'load_failed')
+        self.assertEqual(c(0, 'Success=1\n--\n[NOTICE] (1) : Loading success.\n'
+                              'Success=0\n')[0], 'load_failed')
+        self.assertEqual(c(0, 'Success=1\n--\n')[0], 'rejected')
+        self.assertEqual(c(0, BUSY_BODY)[0], 'rejected')
+
+    def test_lock_wait_is_bounded_and_reported(self):
+        """A caller that cannot get the lock gives up after lock_wait and says
+        the reload was NOT sent (API handlers must not pile up on a hung
+        master)."""
+        m = self.start_master()
+        holder = subprocess.Popen(['flock', self.lock, 'sleep', '5'])
+        self.addCleanup(holder.kill)
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        r = self.reload(lock_wait=0.5)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertFalse(r.ok)
+        self.assertIn('NOT sent', r.message)
+        self.assertEqual(m.reloads_received, 0)
+
+    def test_default_lock_wait_covers_the_holder_worst_case(self):
+        """Unset HAPROXY_RELOAD_LOCK_WAIT = wait as long as a holder can take,
+        so a default waiter never gives up on a legitimately working holder."""
+        self.assertGreater(hm._reload_holder_worst_case(60, 10, 2, 2), 2 * (60 + 10))
+        if not os.environ.get('HAPROXY_RELOAD_LOCK_WAIT'):
+            self.assertIsNone(hm.HAPROXY_RELOAD_LOCK_WAIT)
+
+    def test_python_and_shell_pick_the_same_default_lock(self):
+        env = dict(os.environ)
+        env.pop('HAPROXY_RELOAD_LOCK', None)
+        out = subprocess.run(['bash', '-c', '. "$1"; _hmr_lock_path', '_', LIB],
+                             env=env, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(out, hm._default_reload_lock_path())
+
+    def test_api_handlers_use_a_bounded_lock_wait(self):
+        """Static: every master_reload() call in an API path passes a bound."""
+        with open(os.path.join(MODULE_DIR, 'haproxy_manager.py')) as fh:
+            src = fh.read()
+        code = '\n'.join(l for l in src.split('# Initialize template engine', 1)[1].splitlines()
+                         if not l.lstrip().startswith('#'))
+        calls = re.findall(r'master_reload\(([^)]*)\)', code)
+        self.assertTrue(calls)
+        for args in calls:
+            self.assertIn('lock_wait=', args, 'unbounded master_reload(%s) in an API path' % args)
+        self.assertEqual(len(re.findall(r'master_reload\(attempts=1, lock_wait=10\)', src)), 2,
+                         'IP block/unblock must try once with a short lock wait')
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +593,13 @@ class TestReloadCallSites(MasterFixture):
         ok, msg = hm.reload_haproxy_safely(backup_status='created')
         self.assertTrue(ok, msg)
         self.assertEqual(self.read(hm.HAPROXY_BACKUP_PATH), 'NEW VALIDATED CONFIG\n')
+
+    def test_safely_body_only_succeeds_but_is_not_promoted(self):
+        self.start_master(show_proc='garbled')
+        ok, msg = hm.reload_haproxy_safely(backup_status='created')
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.read(hm.HAPROXY_BACKUP_PATH), 'OLD KNOWN-GOOD\n',
+                         'a reload show proc could not confirm was promoted to known-good')
 
     def test_safely_busy_is_a_failure_without_rollback_or_promotion(self):
         m = self.start_master(modes=['busy'])
@@ -573,11 +647,12 @@ class TestReloadCallSites(MasterFixture):
 class TestShellReloadHelper(MasterFixture):
     """haproxy_master_reload() in scripts/cert-publish-lib.sh."""
 
-    def run_helper(self):
+    def run_helper(self, **env):
         log = os.path.join(self.tmp, 'shell.log')
         p = subprocess.run(
             ['bash', '-c', '. "$1"; haproxy_master_reload', '_', LIB],
-            env=dict(os.environ, LOG_FILE=log), capture_output=True, text=True, timeout=120)
+            env=dict(os.environ, LOG_FILE=log, **env), capture_output=True, text=True,
+            timeout=120)
         return p.returncode, p.stdout + p.stderr
 
     def test_success(self):
@@ -610,6 +685,54 @@ class TestShellReloadHelper(MasterFixture):
         rc, out = self.run_helper()
         self.assertEqual(rc, 0, out)
 
+    def test_numeric_env_is_validated(self):
+        script = ('. "$1"; for v in .5 0.5 2 "" abc -1 0 1e3 " 3"; do '
+                  'printf "%s|" "$(_hmr_seconds "$v" 9)"; done')
+        out = subprocess.run(['bash', '-c', script, '_', LIB], capture_output=True,
+                             text=True).stdout
+        self.assertEqual(out, '0.5|0.5|2|9|9|9|9|9|9|')
+
+    def test_fractional_verify_window_is_honoured(self):
+        self.start_master(modes=['no_increment'])
+        t0 = time.monotonic()
+        rc, out = self.run_helper(HAPROXY_RELOAD_VERIFY_SECONDS='.5')
+        self.assertNotEqual(rc, 0, out)
+        self.assertLess(time.monotonic() - t0, 6, 'sub-second verify window rounded up/ignored')
+
+    def test_final_success_line_is_authoritative(self):
+        script = '. "$1"; _haproxy_reload_verdict "$2" 0'
+        stale = ('[ALERT] earlier: Fatal errors found in configuration.\n'
+                 + SUCCESS_BODY.format(pid=7, old=6))
+        for body, want in ((stale, 'ok'), (FAILURE_BODY.format(pid=7), 'load_failed'),
+                           (BUSY_BODY, 'rejected'), ('Success=1\n--\n', 'rejected')):
+            out = subprocess.run(['bash', '-c', script, '_', LIB, body],
+                                 capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, want, body)
+
+    def test_killed_script_does_not_leave_socat_holding_the_lock(self):
+        self.start_master(hold=3)
+        p = subprocess.Popen(['bash', '-c', '. "$1"; haproxy_master_reload', '_', LIB],
+                             env=dict(os.environ, LOG_FILE=os.devnull),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.master.reloads_received == 0:
+            time.sleep(0.05)
+        self.assertEqual(self.master.reloads_received, 1, 'reload never sent')
+        p.kill()                      # socat is still waiting on the 3 s answer
+        p.wait()
+        free = subprocess.run(['flock', '-n', self.lock, 'true'])
+        self.assertEqual(free.returncode, 0,
+                         'the reload lock is still held after the script was killed')
+
+    def test_symlinked_lock_is_not_followed(self):
+        target = os.path.join(self.tmp, 'victim')
+        os.symlink(target, self.lock)
+        self.start_master()
+        rc, out = self.run_helper()
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(target), 'the lock symlink was followed')
+        self.assertIn('symlink', out)
+
     def test_unparsable_show_proc_is_body_only_with_a_warning(self):
         self.start_master(show_proc='garbled')
         rc, out = self.run_helper()
@@ -639,6 +762,100 @@ class TestNoUncheckedReloads(unittest.TestCase):
                     if re.search(r'reload.*\|\s*socat', code):
                         offenders.append('%s:%d: %s' % (name, n, line.strip()))
         self.assertEqual(offenders, [])
+
+
+# ---------------------------------------------------------------------------
+HAPROXY = shutil.which('haproxy')
+
+
+@unittest.skipUnless(HAPROXY, 'haproxy binary not installed (runs in the image build)')
+class TestRealMaster(MasterFixture):
+    """The same contract against a REAL `haproxy -W -db -S` master, so a
+    HAProxy bump that changes the `show proc` / reload answer format fails the
+    image build instead of silently degrading every reload to body-only."""
+
+    def setUp(self):
+        super().setUp()
+        import socket as _socket
+        s = _socket.socket()
+        s.bind(('127.0.0.1', 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        self.cfg = os.path.join(self.tmp, 'haproxy.cfg')
+        self.write_cfg(valid=True)
+        self.stderr_log = open(os.path.join(self.tmp, 'haproxy.log'), 'ab')
+        self.proc = subprocess.Popen(
+            [HAPROXY, '-W', '-db', '-S', self.sock + ',level,admin', '-f', self.cfg],
+            stdin=subprocess.DEVNULL, stdout=self.stderr_log, stderr=self.stderr_log,
+            start_new_session=True)
+        self.addCleanup(self._stop)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if hm.master_show_proc() is not None:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail('real haproxy master never answered show proc')
+
+    def _stop(self):
+        import signal
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        self.proc.wait(10)
+        self.stderr_log.close()
+
+    def write_cfg(self, valid):
+        body = ('global\n    maxconn 100\n\n'
+                'defaults\n    mode http\n    timeout connect 1s\n'
+                '    timeout client 5s\n    timeout server 5s\n\n'
+                'frontend fe\n    bind 127.0.0.1:%d\n'
+                '    http-request return status 200 content-type text/plain string ok\n'
+                % self.port)
+        if not valid:
+            body += '\nthis-is-not-a-haproxy-keyword 1\n'
+        with open(self.cfg, 'w') as fh:
+            fh.write(body)
+
+    def test_show_proc_parses(self):
+        p = hm.master_show_proc()
+        self.assertIsNotNone(p)
+        self.assertEqual(p.master_pid, self.proc.pid)
+        self.assertEqual(len(p.workers), 1)
+
+    def test_good_reload_is_verified_by_show_proc(self):
+        before = hm.master_show_proc()
+        r = self.reload()
+        self.assertTrue(r.ok, r.message)
+        self.assertEqual(r.verified, 'show-proc', r.message)
+        after = hm.master_show_proc()
+        self.assertEqual(after.reloads, before.reloads + 1)
+        self.assertNotIn(after.workers[0], before.all_worker_pids)
+
+    def test_broken_config_is_load_failed_and_not_retried(self):
+        before = hm.master_show_proc()
+        self.write_cfg(valid=False)
+        r = self.reload()
+        self.assertFalse(r.ok, r.message)
+        self.assertTrue(r.load_failed, r.message)
+        after = hm.master_show_proc()
+        self.assertEqual(after.reloads, before.reloads + 1, 'retried a refused config')
+        self.write_cfg(valid=True)
+        r = self.reload()
+        self.assertEqual(r.verified, 'show-proc', r.message)
+
+    def test_shell_helper_against_the_real_master(self):
+        env = dict(os.environ, LOG_FILE=os.devnull)
+        run = lambda: subprocess.run(['bash', '-c', '. "$1"; haproxy_master_reload', '_', LIB],
+                                     env=env, capture_output=True, text=True, timeout=120)
+        p = run()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('verified', p.stdout + p.stderr)
+        self.write_cfg(valid=False)
+        p = run()
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('config refused', p.stdout + p.stderr)
 
 
 if __name__ == '__main__':

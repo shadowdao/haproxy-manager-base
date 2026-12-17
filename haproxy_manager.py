@@ -888,17 +888,28 @@ def spawn_haproxy_master():
 #     waited while another caller's reload was sent AFTER it asked, and was
 #     verified, is coalesced onto that reload (it already loaded this caller's
 #     config, which was written before the call) instead of reloading again;
-#   * success = body has "Loading success." and no failure marker, AND `show
-#     proc` shows the master reload counter increased (or a new master) and a
-#     worker pid that was not there before. An unparsable `show proc` cannot
-#     verify: that falls back to the body with a loud warning, and the result
-#     says verified='body-only';
+#   * success = the answer's final `Success=` line is 1 (when present) and it
+#     has "Loading success.", AND `show proc` shows the master reload counter
+#     increased (or a new master) and a worker pid that was not there before.
+#     An unparsable `show proc` cannot verify: that falls back to the body,
+#     logged at ERROR, and the result says verified='body-only' (callers must
+#     not treat it as proof: reload_haproxy_safely() does not promote it to the
+#     known-good backup);
 #   * a rejected/busy/empty/unconfirmed answer, or a "success" HAProxy never
 #     acts on, is retried ONCE after HAPROXY_RELOAD_RETRY_WAIT;
 #   * an explicit load failure (Success=0, [ALERT] without success) is NOT
 #     retried and is reported with load_failed=True so reload_haproxy_safely()
 #     can roll the config back; anything else unverified is load_failed=False;
-#   * never raises: every failure comes back as ReloadResult(ok=False).
+#   * never raises: every failure comes back as ReloadResult(ok=False);
+#   * bounded: a caller waits at most `lock_wait` for the lock (default: the
+#     holder's worst case, _reload_holder_worst_case()); API handlers pass a
+#     short HAPROXY_RELOAD_API_LOCK_WAIT so a hung master cannot pin every
+#     gunicorn thread (and /health with them).
+#
+# HAPROXY_MASTER_SOCKET must name the same socket as the `-S` of
+# spawn_haproxy_master() and scripts/haproxy-supervisor.sh (both
+# /tmp/haproxy-cli; haproxy_cli() and the operator scripts assume it too). It
+# is a test seam, not a deployment knob.
 #
 # All tunables are optional env vars with safe defaults (shared image).
 # scripts/test-master-reload.py drives this against a fake master CLI socket.
@@ -906,7 +917,16 @@ def spawn_haproxy_master():
 # same semantics, same lock file.
 # ---------------------------------------------------------------------------
 HAPROXY_MASTER_SOCKET = os.environ.get('HAPROXY_MASTER_SOCKET', '/tmp/haproxy-cli')
-HAPROXY_RELOAD_LOCK_PATH = os.environ.get('HAPROXY_RELOAD_LOCK', '/tmp/haproxy-reload.lock')
+
+
+def _default_reload_lock_path():
+    """/run when writable (not world-writable like /tmp), else /tmp. The shell
+    twin in cert-publish-lib.sh makes the same choice."""
+    return ('/run/haproxy-reload.lock' if os.access('/run', os.W_OK)
+            else '/tmp/haproxy-reload.lock')
+
+
+HAPROXY_RELOAD_LOCK_PATH = os.environ.get('HAPROXY_RELOAD_LOCK') or _default_reload_lock_path()
 
 
 def _env_positive_seconds(name, default):
@@ -923,8 +943,29 @@ HAPROXY_RELOAD_TIMEOUT = _env_positive_seconds('HAPROXY_RELOAD_TIMEOUT', 60)
 # How long to poll `show proc` for the new worker after a success answer.
 HAPROXY_RELOAD_VERIFY_SECONDS = _env_positive_seconds('HAPROXY_RELOAD_VERIFY_SECONDS', 10)
 HAPROXY_RELOAD_RETRY_WAIT = _env_positive_seconds('HAPROXY_RELOAD_RETRY_WAIT', 2)
-# How long a caller waits for another caller's reload to finish.
-HAPROXY_RELOAD_LOCK_WAIT = _env_positive_seconds('HAPROXY_RELOAD_LOCK_WAIT', 180)
+# How long a caller waits for another caller's reload to finish. Unset = the
+# holder's worst case (_reload_holder_worst_case()), so a waiter never gives
+# up on a holder that is still legitimately working.
+HAPROXY_RELOAD_LOCK_WAIT = (_env_positive_seconds('HAPROXY_RELOAD_LOCK_WAIT', 1)
+                            if os.environ.get('HAPROXY_RELOAD_LOCK_WAIT') else None)
+# Lock wait for HTTP API handlers: short, so a hung master cannot pin every
+# gunicorn thread. A waiter that gives up reports "reload not sent".
+HAPROXY_RELOAD_API_LOCK_WAIT = _env_positive_seconds('HAPROXY_RELOAD_API_LOCK_WAIT', 30)
+# `show proc` answer timeout, and the extra seconds a socat call may take on
+# top of its -t timeout before subprocess kills it.
+_SHOW_PROC_TIMEOUT = 3
+_SOCAT_SLACK = 2
+_SHOW_PROC_TRIES = 3
+_SHOW_PROC_PAUSE = 0.3
+
+
+def _reload_holder_worst_case(timeout, verify_seconds, attempts, retry_wait):
+    """Longest a master_reload() can hold the lock, from the same constants."""
+    show_proc = _SHOW_PROC_TIMEOUT + _SOCAT_SLACK
+    per_attempt = (_SHOW_PROC_TRIES * show_proc + (_SHOW_PROC_TRIES - 1) * _SHOW_PROC_PAUSE
+                   + timeout + _SOCAT_SLACK
+                   + verify_seconds + show_proc + 0.2)
+    return attempts * per_attempt + (attempts - 1) * retry_wait
 
 # A worker refused the new configuration: a config problem, roll back.
 _RELOAD_LOAD_FAILURE_MARKERS = (
@@ -935,6 +976,7 @@ _RELOAD_LOAD_FAILURE_MARKERS = (
 )
 _RELOAD_SUCCESS_MARKER = 'Loading success'
 _SHOW_PROC_FAILED_RE = re.compile(r'\[failed:\s*(\d+)\]')
+_RELOAD_STATUS_RE = re.compile(r'^\s*Success=(\d+)\s*$', re.MULTILINE)
 
 _RELOAD_THREAD_LOCK = threading.Lock()
 # In-process copy of the lock-file stamp (time the last VERIFIED reload was
@@ -1056,7 +1098,7 @@ def _master_cli_send(command, timeout):
         proc = subprocess.run(
             ['socat', '-t', '%g' % timeout, 'stdio', HAPROXY_MASTER_SOCKET],
             input=command + '\n', capture_output=True, text=True,
-            timeout=timeout + 5)
+            timeout=timeout + _SOCAT_SLACK)
         return proc.returncode, proc.stdout or '', (proc.stderr or '').strip()
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode('utf-8', 'replace') if isinstance(e.stdout, bytes) else (e.stdout or '')
@@ -1065,14 +1107,14 @@ def _master_cli_send(command, timeout):
         return None, '', str(e)
 
 
-def master_show_proc(timeout=5):
+def master_show_proc(timeout=_SHOW_PROC_TIMEOUT):
     rc, out, _err = _master_cli_send('show proc', timeout)
     if rc != 0:
         return None
     return parse_master_show_proc(out)
 
 
-def _show_proc_settled(tries=3, pause=0.3):
+def _show_proc_settled(tries=_SHOW_PROC_TRIES, pause=_SHOW_PROC_PAUSE):
     for i in range(tries):
         proc = master_show_proc()
         if proc is not None:
@@ -1085,7 +1127,18 @@ def _show_proc_settled(tries=3, pause=0.3):
 def classify_reload_answer(returncode, body, error=''):
     """('ok'|'load_failed'|'rejected', reason) for one `reload` answer."""
     text = body or ''
-    if any(marker in text for marker in _RELOAD_LOAD_FAILURE_MARKERS):
+    # HAProxy >= 2.7 states the outcome in a `Success=N` line; the LAST one is
+    # authoritative over any marker text earlier in the answer (a stale
+    # "Fatal errors found" quoted before `Success=1` is not a refusal).
+    status = _RELOAD_STATUS_RE.findall(text)
+    if status:
+        if status[-1] == '0':
+            return 'load_failed', 'HAProxy answered Success=0 (configuration refused)'
+        if returncode == 0 and _RELOAD_SUCCESS_MARKER in text:
+            return 'ok', 'Success=1, Loading success.'
+        if returncode == 0:
+            return 'rejected', 'Success=1 but no "Loading success." in the answer'
+    elif any(marker in text for marker in _RELOAD_LOAD_FAILURE_MARKERS):
         return 'load_failed', 'HAProxy refused to load the configuration'
     if '[ALERT]' in text and _RELOAD_SUCCESS_MARKER not in text:
         return 'load_failed', 'HAProxy printed [ALERT] and no "Loading success."'
@@ -1198,7 +1251,7 @@ def _master_reload_locked(timeout, verify_seconds, attempts, retry_wait):
                 msg = ('HAProxy answered "Loading success." but `show proc` on %s could '
                        'not be read before the reload, so the new worker could NOT be '
                        'verified (body-only)' % HAPROXY_MASTER_SOCKET)
-                logger.warning(msg)
+                logger.error(msg)
                 return ReloadResult(True, msg, verified='body-only', body=body,
                                     attempts=attempt), sent_at
             ok, post, new = _wait_for_new_worker(pre, verify_seconds)
@@ -1227,7 +1280,13 @@ def master_reload(timeout=None, verify_seconds=None, attempts=2, retry_wait=None
     timeout = HAPROXY_RELOAD_TIMEOUT if timeout is None else timeout
     verify_seconds = HAPROXY_RELOAD_VERIFY_SECONDS if verify_seconds is None else verify_seconds
     retry_wait = HAPROXY_RELOAD_RETRY_WAIT if retry_wait is None else retry_wait
-    lock_wait = HAPROXY_RELOAD_LOCK_WAIT if lock_wait is None else lock_wait
+    attempts = max(1, int(attempts))
+    # Any holder may be running the default 2 attempts with these constants.
+    holder_worst = _reload_holder_worst_case(timeout, verify_seconds,
+                                             max(2, attempts), retry_wait)
+    if lock_wait is None:
+        lock_wait = (HAPROXY_RELOAD_LOCK_WAIT if HAPROXY_RELOAD_LOCK_WAIT is not None
+                     else holder_worst + 5)
     requested_at = time.time()
     try:
         with _reload_lock(lock_wait) as fh:
@@ -1237,10 +1296,17 @@ def master_reload(timeout=None, verify_seconds=None, attempts=2, retry_wait=None
                 logger.info(msg)
                 return ReloadResult(True, msg, verified='coalesced')
             result, sent_at = _master_reload_locked(timeout, verify_seconds,
-                                                    max(1, int(attempts)), retry_wait)
+                                                    attempts, retry_wait)
             if result.ok and result.verified == 'show-proc' and sent_at is not None:
                 _write_reload_stamp(fh, sent_at)
             return result
+    except TimeoutError as e:
+        msg = ('HAProxy reload NOT sent: another reload still held the reload lock '
+               'after %gs (%s; one reload can hold it up to ~%.0fs). Whatever is on '
+               'disk is not verified as loaded; it is loaded by the next reload '
+               'that is sent after it was written' % (lock_wait, e, holder_worst))
+        logger.error(msg)
+        return ReloadResult(False, msg)
     except Exception as e:
         msg = 'HAProxy reload could not be performed: %s' % e
         logger.error(msg)
@@ -1346,7 +1412,7 @@ def reload_haproxy():
         if is_process_running('haproxy'):
             # Verified reload: socat's exit status says nothing (see
             # master_reload()).
-            result = master_reload()
+            result = master_reload(lock_wait=HAPROXY_RELOAD_API_LOCK_WAIT)
             if result.ok:
                 log_operation('reload_haproxy', True, result.message)
                 return jsonify({'status': 'success'}), 200
@@ -2208,30 +2274,23 @@ def renew_certificates():
                 # untouched, so nothing unvalidated is being loaded.
                 # generate_config() performs the VERIFIED reload itself
                 # (reload_haproxy_safely() -> master_reload()) and raises if it
-                # was not verified. This used to be followed by a second,
-                # unchecked `reload` sent straight after the first one.
-                try:
-                    generate_config()
-                    reload_ok, reload_error = True, None
-                except Exception as e:
-                    reload_ok, reload_error = False, str(e)
+                # was not verified -> the outer handler answers 500 'error', as
+                # it always did for a generate_config() failure. This used to
+                # be followed by a second, unchecked `reload` sent straight
+                # after the first one.
+                generate_config()
 
-                if reload_ok:
-                    if publish_failures:
-                        error_msg = (
-                            f'{len(publish_failures)} renewed certificate(s) could '
-                            'not be published and are still being served from '
-                            'their previous bundle')
-                        log_operation('renew_certificates', False, error_msg)
-                        return jsonify({'status': 'partial_success',
-                                        'message': error_msg,
-                                        'failures': publish_failures}), 500
-                    log_operation('renew_certificates', True, 'Certificates renewed and HAProxy reloaded')
-                    return jsonify({'status': 'success', 'message': 'Certificates renewed and HAProxy reloaded'})
-                else:
-                    error_msg = f'Certificates renewed but HAProxy reload failed: {reload_error}'
+                if publish_failures:
+                    error_msg = (
+                        f'{len(publish_failures)} renewed certificate(s) could '
+                        'not be published and are still being served from '
+                        'their previous bundle')
                     log_operation('renew_certificates', False, error_msg)
-                    return jsonify({'status': 'partial_success', 'message': error_msg}), 500
+                    return jsonify({'status': 'partial_success',
+                                    'message': error_msg,
+                                    'failures': publish_failures}), 500
+                log_operation('renew_certificates', True, 'Certificates renewed and HAProxy reloaded')
+                return jsonify({'status': 'success', 'message': 'Certificates renewed and HAProxy reloaded'})
             else:
                 log_operation('renew_certificates', True, 'No certificates needed renewal')
                 return jsonify({'status': 'success', 'message': 'No certificates needed renewal'})
@@ -2722,9 +2781,12 @@ def add_blocked_ip():
         # Reload HAProxy to ensure consistency
         try:
             if is_process_running('haproxy'):
-                reload_result = master_reload()
+                # The response never depends on this reload (the map file is
+                # authoritative and the runtime map is the fast path), so wait
+                # briefly and try once: a hung master must not pin API threads.
+                reload_result = master_reload(attempts=1, lock_wait=10)
                 if not reload_result.ok:
-                    logger.warning(f"HAProxy reload failed after blocking IP {ip_address}: {reload_result.message}")
+                    logger.error(f"HAProxy reload not verified after blocking IP {ip_address}: {reload_result.message}")
         except Exception as e:
             logger.warning(f"Error reloading HAProxy after blocking IP {ip_address}: {e}")
         
@@ -2782,9 +2844,12 @@ def remove_blocked_ip():
         # Reload HAProxy to ensure consistency
         try:
             if is_process_running('haproxy'):
-                reload_result = master_reload()
+                # The response never depends on this reload (the map file is
+                # authoritative and the runtime map is the fast path), so wait
+                # briefly and try once: a hung master must not pin API threads.
+                reload_result = master_reload(attempts=1, lock_wait=10)
                 if not reload_result.ok:
-                    logger.warning(f"HAProxy reload failed after unblocking IP {ip_address}: {reload_result.message}")
+                    logger.error(f"HAProxy reload not verified after unblocking IP {ip_address}: {reload_result.message}")
         except Exception as e:
             logger.warning(f"Error reloading HAProxy after unblocking IP {ip_address}: {e}")
         
@@ -4305,11 +4370,18 @@ def reload_haproxy_safely(backup_status=None):
             # Verified reload over the master CLI (master_reload()): never
             # socat's exit status, which is 0 for a rejected reload too.
             try:
-                reload_result = master_reload()
+                # API handlers call this (via generate_config()): bounded wait.
+                reload_result = master_reload(lock_wait=HAPROXY_RELOAD_API_LOCK_WAIT)
 
                 if reload_result.ok:
-                    if reload_result.verified == 'show-proc':
-                        logger.info(reload_result.message)
+                    if reload_result.verified == 'body-only':
+                        # HAProxy said "Loading success." but show proc could
+                        # not confirm a new worker: report success as before,
+                        # but never record an unproven config as known-good.
+                        logger.error("Reload not verified via show proc; NOT promoting "
+                                     "the config to the known-good backup")
+                        return True, reload_result.message
+                    logger.info(reload_result.message)
                     # Now - and only now - is this config known good.
                     promote_current_config_to_backup()
                     return True, reload_result.message
@@ -4320,7 +4392,7 @@ def reload_haproxy_safely(backup_status=None):
                     restored, restore_msg = restore_backup()
                     error_msg = f"HAProxy reload failed: {reload_result.message}"
                     if restored:
-                        rollback_reload = master_reload()
+                        rollback_reload = master_reload(lock_wait=HAPROXY_RELOAD_API_LOCK_WAIT)
                         if not rollback_reload.ok:
                             error_msg += (" | reload of the restored config not "
                                           f"verified: {rollback_reload.message}")
