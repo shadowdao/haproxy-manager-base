@@ -204,6 +204,80 @@ Authorization: Bearer your-api-key
 }
 ```
 
+Since 2026.12.2 every reload (this endpoint, config regeneration, certificate
+renewal, IP block/unblock, and `renew-certificates.sh` / `sync-certificates.sh`)
+is **verified**. Before 2026.12.2 a reload HAProxy rejected was reported as
+success, because socat exits 0 either way.
+
+* **Success** means HAProxy answered `Loading success.` (`Success=1` header)
+  AND its master `show proc` shows a new worker. Two weaker outcomes also
+  return success: *coalesced* (another caller's verified reload, sent after
+  this request, already loaded the change) and *body-only* (HAProxy said
+  `Loading success.` but `show proc` could not be read; logged as an ERROR,
+  and the config is not recorded as the known-good rollback target).
+* **Refused config** (`Success=0` / `[ALERT]`): not retried. Config
+  regeneration rolls back to the last known-good config and reloads it.
+* **Busy, no answer, or a "success" HAProxy never acts on**: retried once, then
+  reported as `{"status": "failed", "error": "..."}` (HTTP 500); the validated
+  config stays on disk and is not rolled back.
+* Reloads are serialized across processes with a lock file
+  (`HAPROXY_RELOAD_LOCK`). API calls wait at most `HAPROXY_RELOAD_API_LOCK_WAIT`
+  (30 s) for another reload to finish, then fail with "reload NOT sent".
+* **Added latency:** a verified reload typically takes 0.1-2 s longer than the
+  old fire-and-forget command. `POST`/`DELETE /api/blocked-ips` now wait for
+  one verified reload attempt (at most 10 s for the lock plus one reload,
+  normally under 2 s) before answering; their response does not depend on it.
+
+## Operator scripts (runtime CLI)
+
+Inside the container, `scripts/hapctl.py` is the one tool for HAProxy runtime
+state. It uses the same client as the API (`haproxy_cli_client.py`): it adds
+the `@1` worker prefix on the master socket (`/tmp/haproxy-cli`, falling back
+to the bare command on a plain stats socket), reads each answer until HAProxy
+closes the connection (deadline `HAPROXY_CLI_TIMEOUT`), and judges the answer
+BODY. The old scripts piped into `socat stdio`, which exits 0 for a rejected
+command and returns an EMPTY answer after 0.5 s when the worker is slow, and an
+empty answer is also what a successful `add map` looks like.
+
+The existing scripts are kept as thin shims, with the same arguments, usage text,
+output and exit codes:
+
+| Script | Runs | Changes |
+|--------|------|---------|
+| `clear-ip.sh <IP>` | `hapctl.py clear-ip` | Sends `clear table web key <IP>`; the old `del table` is not a HAProxy command, so the old script never cleared anything and still printed "Successfully cleared". It now exits 1 if HAProxy rejects the command or the IP is still in the table. A key that is not in the table counts as cleared. |
+| `manage-blocked-ips.sh <cmd> [IP]` | `hapctl.py blocked-ips` | It exits 1 (and does not print "Blocked IP" or "Unblocked IP") when HAProxy rejects the runtime change or does not answer in time; the map file is still updated, so the next reload enforces it. `blacklist`, `unblacklist` and `auto-blacklist` now fail visibly, because the `web` table stores no `gpc` counters (HAProxy answers `Unknown data type`). block, unblock and clear write the map file under the reload lock (waiting at most `HAPCTL_LOCK_WAIT`) and send the runtime command after releasing it, so an in-flight reload cannot drop the change and a hung worker cannot block reloads. |
+| `show-edge-ip-rates.sh` | its own parser; the socket exchange runs through `hapctl.py raw` | A slow or cut-off answer is now an error instead of a short table. The "Operator actions" footer text changed: it used to suggest `printf ... \| socat stdio` commands and now names `hapctl.py raw --worker [--expect-empty]` and `clear-ip.sh`. |
+
+IP arguments must be a bare IPv4 or IPv6 address (a CIDR network is also accepted
+for block and unblock, but not `/0` and not one with host bits set, such as
+`10.0.0.1/8`). Anything else is refused before anything is sent: the IP is placed
+into a CLI command line, where whitespace, `;` and newlines are syntax. IPs are
+written and sent in canonical form (`2001:0db8::1` becomes `2001:db8::1`, so both
+spellings are one entry). unblock still deletes every spelling the map file
+used, because HAProxy's `del map` matches the key text byte for byte. The map
+file is replaced atomically (a temp file in the same directory, then a rename)
+and keeps its mode and owner. Mount it as part of a **directory**, as this
+README's `docker run` examples and WHP do with `-v haproxy:/etc/haproxy`. A
+single-file bind mount (`-v ./blocked_ips.map:/etc/haproxy/blocked_ips.map`)
+cannot be renamed over: the rename fails with EBUSY, and that already applied
+to the API's own map writes (`write_config_atomically()`).
+
+Which socket each tool talks to:
+
+| Who | Setting | Default |
+|-----|---------|---------|
+| API (`haproxy_cli()`) | none: `/var/run/haproxy.sock` if it exists, else the master socket | `/tmp/haproxy-cli` |
+| `master_reload()`, the cert scripts' reload helper, `hapctl.py` and its shims | `HAPROXY_MASTER_SOCKET` (a test seam; it must match HAProxy's `-S`), or `hapctl.py --socket` | `/tmp/haproxy-cli` |
+| `show-edge-ip-rates.sh` | `HAPROXY_SOCKET`, else `HAPROXY_MASTER_SOCKET` | `/tmp/haproxy-cli` |
+
+`hapctl.py raw` sends ONE command line. HAProxy treats `;` as a command
+separator, so `raw --worker 'a; b'` sends `@1 a; b`: only `a` reaches the
+worker, `b` runs on the master, and `--expect-empty` judges the combined
+answer. Use one call per command. `hapctl.py` exits 0 on success, 1 on any
+failure or subcommand usage error, and 2 for an unknown subcommand.
+For raw access, run `hapctl.py raw [--worker] [--expect-empty] [--timeout S] '<command>'`
+(see `IP_BLOCKING_API.md`).
+
 ## New Certificate Management Endpoints
 
 ### Request Certificate Generation
@@ -381,6 +455,18 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
 | `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
+| `HAPROXY_RELOAD_TIMEOUT` | Seconds to wait for HAProxy's answer to `reload` (it answers once the new worker has loaded or failed) | 60 |
+| `HAPROXY_RELOAD_VERIFY_SECONDS` | Seconds to poll the master's `show proc` for the new worker after a success answer | 10 |
+| `HAPROXY_RELOAD_RETRY_WAIT` | Pause before the single retry of an unverified reload | 2 |
+| `HAPROXY_RELOAD_LOCK` | Lock file serializing reloads across processes (Python and the cert scripts) | `/run/haproxy-reload.lock` (`/tmp/...` if `/run` is not writable) |
+| `HAPROXY_RELOAD_LOCK_WAIT` | Max seconds a non-API caller (cert scripts) waits for the lock | the holder's worst case (~190 s with the defaults) |
+| `HAPROXY_RELOAD_API_LOCK_WAIT` | Max seconds an API request waits for the lock (bounded so a hung master cannot tie up every API thread) | 30 |
+| `HAPROXY_MASTER_SOCKET` | Master CLI socket used for reloads. Must be the `-S` path HAProxy is started with (`spawn_haproxy_master()` and `haproxy-supervisor.sh` use `/tmp/haproxy-cli`, as do the other CLI users); test seam, do not change in deployments | `/tmp/haproxy-cli` |
+| `HAPROXY_CLI_TIMEOUT` | Deadline (seconds, whole exchange) for one runtime CLI command (`add/del/show map`, `show/set/clear table`, ...) sent by `scripts/hapctl.py` and its shims. A command HAProxy has not finished answering by then is an ERROR, never an empty success | 30 |
+| `HAPROXY_CLI_API_TIMEOUT` | The same deadline for runtime commands sent by the API. Loops over many IPs (`/api/blocked-ips/sync`, `/api/security/clear-expired`) stop at the first timeout and report a partial result | 10 |
+| `HAPROXY_BLOCKED_IPS_MAP` | Map file `manage-blocked-ips.sh` / `hapctl.py blocked-ips` edits (the API always uses `/etc/haproxy/blocked_ips.map`) | `/etc/haproxy/blocked_ips.map` |
+| `HAPCTL_LOCK_WAIT` | Seconds `manage-blocked-ips.sh` block/unblock/clear wait for an in-flight reload (`HAPROXY_RELOAD_LOCK`) before writing the map file without it (the runtime command is sent after the lock is released) | 30 |
+| `HAPROXY_SOCKET` | CLI socket read by `show-edge-ip-rates.sh` only (kept from before; falls back to `HAPROXY_MASTER_SOCKET`) | `/tmp/haproxy-cli` |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
 
 ## Non-WHP deployments (standalone edges)

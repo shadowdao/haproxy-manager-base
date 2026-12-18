@@ -255,8 +255,37 @@ exit 0
 
 STUB_SOCAT = """\
 #!/bin/sh
-# Test stub for socat: record that a reload was attempted, and what was sent.
-{ printf 'socat %s <<' "$*"; cat; printf '>>\\n'; } >> "$SOCAT_LOG"
+# Test stub for socat: a fake HAProxy MASTER CLI. Records every command sent
+# (SOCAT_LOG) and answers `show proc` / `reload` the way HAProxy 3.2 does
+# (bodies captured from a real 3.2.28 master), because the scripts verify a
+# reload from the ANSWER and `show proc`, never from socat's exit status.
+# SOCAT_RELOAD_MODE: success (default) | busy | no_increment | load_failure
+cmd=$(cat)
+printf 'socat %s <<%s\\n>>\\n' "$*" "$cmd" >> "$SOCAT_LOG"
+state="$SOCAT_LOG.state"
+[ -f "$state" ] || echo "0 1000" > "$state"
+read -r reloads pid < "$state"
+case "$cmd" in
+  "show proc")
+    printf '#<PID>          <type>          <reloads>       <uptime>        <version>\\n'
+    printf '1               master          %s [failed: 0]   0d00h01m00s     3.2.0\\n' "$reloads"
+    printf '# workers\\n%s            worker          0               0d00h00m10s     3.2.0\\n' "$pid"
+    ;;
+  reload)
+    case "${SOCAT_RELOAD_MODE:-success}" in
+      success)
+        echo "$((reloads + 1)) $((pid + 1))" > "$state"
+        printf 'Success=1\\n--\\n[NOTICE]   (1) : Loading success.\\n' ;;
+      no_increment)
+        printf 'Success=1\\n--\\n[NOTICE]   (1) : Loading success.\\n' ;;
+      load_failure)
+        echo "$((reloads + 1)) $pid" > "$state"
+        printf 'Success=0\\n--\\n[ALERT]    (9) : config : Fatal errors found in configuration.\\n' ;;
+      busy)
+        printf 'Another reload is still in progress.\\n' ;;
+    esac
+    ;;
+esac
 exit 0
 """
 
@@ -378,6 +407,10 @@ class CertScriptFixture(unittest.TestCase):
             'ERROR_LOG_FILE': self.error_log,
             'HAPROXY_CONFIG': self.haproxy_cfg,
             'SOCAT_LOG': self.socat_log,
+            # haproxy_master_reload(): keep the lock and the waits local/short.
+            'HAPROXY_RELOAD_LOCK': os.path.join(self.tmp, 'haproxy-reload.lock'),
+            'HAPROXY_RELOAD_RETRY_WAIT': '0.1',
+            'HAPROXY_RELOAD_VERIFY_SECONDS': '1',
         })
         env.update(overrides)
         return env
@@ -395,7 +428,12 @@ class CertScriptFixture(unittest.TestCase):
             env=self.env(), capture_output=True, text=True).returncode == 0
 
     def reload_attempted(self):
-        return os.path.exists(self.socat_log) and os.path.getsize(self.socat_log) > 0
+        return os.path.exists(self.socat_log) and '<<reload' in read(self.socat_log)
+
+    def reloads_sent(self):
+        if not os.path.exists(self.socat_log):
+            return 0
+        return read(self.socat_log).count('<<reload')
 
     def logs(self):
         text = ''
@@ -626,6 +664,36 @@ class CertScriptBehaviour:
         self.run_it()
         self.assertTrue(self.reload_attempted())
         self.assertIn('reload', read(self.socat_log))
+
+    # -- reload VERIFICATION (2026-12: socat exit 0 is not a reload) ------
+    def test_a_reload_the_master_rejects_is_a_failure(self):
+        """Busy/rejected answer, clean socat exit: the false-success case."""
+        result = self.run_it(SOCAT_RELOAD_MODE='busy')
+        self.assertNotEqual(result.returncode, 0,
+                            'a reload HAProxy rejected in the answer body was '
+                            'reported as success (socat exited 0)')
+        self.assertIn('NOT verified', self.logs())
+        self.assertNotIn('HAProxy reloaded successfully', self.logs())
+        self.assertEqual(self.reloads_sent(), 2, 'expected exactly one retry')
+
+    def test_a_success_answer_without_a_new_worker_is_a_failure(self):
+        """The production case: 'success' but the master never reloaded."""
+        result = self.run_it(SOCAT_RELOAD_MODE='no_increment')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no new worker', self.logs())
+        self.assertNotIn('HAProxy reloaded successfully', self.logs())
+
+    def test_a_refused_config_fails_without_retry(self):
+        result = self.run_it(SOCAT_RELOAD_MODE='load_failure')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('config refused', self.logs())
+        self.assertEqual(self.reloads_sent(), 1)
+
+    def test_a_verified_reload_is_logged_as_verified(self):
+        result = self.run_it()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('HAProxy reloaded successfully (verified', self.logs())
+        self.assertEqual(self.reloads_sent(), 1)
 
     def test_reload_is_not_attempted_when_nothing_was_updated(self):
         shutil.rmtree(self.domain_dir)

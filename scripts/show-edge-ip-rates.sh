@@ -40,7 +40,8 @@
 #
 # ENVIRONMENT
 #   SHOW_ALL=1               same as --all
-#   HAPROXY_SOCKET=<path>    override the CLI socket (default /tmp/haproxy-cli)
+#   HAPROXY_SOCKET=<path>    override the CLI socket (default: $HAPROXY_MASTER_SOCKET,
+#                            else /tmp/haproxy-cli)
 #   HAPROXY_TABLE_DUMP=<file>
 #                            parse a previously captured `show table web` dump
 #                            from a file instead of talking to the socket.
@@ -49,13 +50,16 @@
 #
 # NOTE ON THE SOCKET
 #   /tmp/haproxy-cli is HAProxy's MASTER CLI socket, so worker commands need an
-#   `@1` prefix. Without it HAProxy answers "Unknown command: 'show' ..." AND
-#   socat still exits 0 — so exit status is worthless here and this script
-#   inspects the RESPONSE BODY instead.
+#   `@1` prefix. Without it HAProxy answers "Unknown command: 'show' ..." with
+#   a clean close — so a transport status is worthless here and this script
+#   inspects the RESPONSE BODY instead. The socket exchange itself goes through
+#   `hapctl.py raw` (haproxy_cli_client.py), which reads the answer until
+#   HAProxy closes the connection and FAILS on a timeout; the old bare
+#   `socat stdio` returned an empty or cut-off answer with exit 0 after 0.5 s.
 
 set -euo pipefail
 
-SOCKET="${HAPROXY_SOCKET:-/tmp/haproxy-cli}"
+SOCKET="${HAPROXY_SOCKET:-${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}}"
 TABLE="web"
 
 # Fields this script expects the `web` stick table to store. Keep on ONE line
@@ -101,7 +105,7 @@ EOF
 }
 
 # Return 0 if the CLI response body is a rejection rather than table data.
-# Checked on the body because socat's exit status is 0 either way.
+# Checked on the body because the socket exchange succeeds either way.
 body_is_rejected() {
     local first
     first=$(first_nonblank "$1")
@@ -111,8 +115,13 @@ body_is_rejected() {
     esac
 }
 
+HAPCTL="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/hapctl.py"
+[ -f "$HAPCTL" ] || HAPCTL=/haproxy/scripts/hapctl.py
+
+# Complete answer on stdout, or a non-zero exit with the reason on stderr
+# (timeout, socket unreachable). The body is judged below, not here.
 send_cmd() {
-    printf '%s\n' "$1" | socat stdio "$SOCKET" 2>/dev/null
+    python3 "$HAPCTL" --socket "$SOCKET" raw "$1"
 }
 
 # ---------------------------------------------------------------- fetch data
@@ -124,7 +133,7 @@ if [ -n "${HAPROXY_TABLE_DUMP:-}" ]; then
     SOURCE="file $HAPROXY_TABLE_DUMP"
 else
     [ -S "$SOCKET" ] || die "HAProxy CLI socket not found at $SOCKET (is HAProxy running, and are you inside the haproxy-manager container?)"
-    command -v socat >/dev/null 2>&1 || die "socat is not installed; cannot talk to $SOCKET"
+    command -v python3 >/dev/null 2>&1 || die "python3 is not installed; cannot talk to $SOCKET"
 
     # Master socket form first, then the plain stats-socket form.
     BODY=$(send_cmd "@1 show table $TABLE" || true)
@@ -306,9 +315,9 @@ echo "  grep -aE ' (429|403) ' /var/log/haproxy.log | tail -20    # rate-limit /
 echo "  grep -a 'cip=<IP>' /var/log/haproxy.log | tail -50        # one client"
 echo "  grep -a 'id=<uuid>' /var/log/haproxy.log                  # one request reference"
 echo
-echo "Operator actions (via the MASTER CLI socket — the @1 prefix is required):"
-echo "  printf '@1 show table $TABLE key <IP>\\n'  | socat stdio $SOCKET"
-echo "  printf '@1 set table $TABLE key <IP> data.http_req_rate 0\\n' | socat stdio $SOCKET"
-echo "  printf '@1 clear table $TABLE key <IP>\\n' | socat stdio $SOCKET   # drop one entry"
-echo "  printf '@1 clear table $TABLE\\n'          | socat stdio $SOCKET   # drop ALL entries"
+echo "Operator actions (hapctl.py adds the @1 prefix and checks HAProxy's answer):"
+echo "  $HAPCTL raw --worker 'show table $TABLE key <IP>'"
+echo "  $HAPCTL raw --worker --expect-empty 'set table $TABLE key <IP> data.http_req_rate 0'"
+echo "  $(dirname "$HAPCTL")/clear-ip.sh <IP>                         # drop one entry"
+echo "  $HAPCTL raw --worker --expect-empty 'clear table $TABLE'   # drop ALL entries"
 echo "==================================================================="

@@ -112,6 +112,7 @@ WORKDIR /haproxy
 COPY ./templates /haproxy/templates
 COPY requirements.txt /haproxy/
 COPY haproxy_manager.py /haproxy/
+COPY haproxy_cli_client.py /haproxy/
 COPY haproxy_gunicorn_worker.py /haproxy/
 # Read by GET /api/capabilities (WHP gates whole-site re-bundling on it).
 COPY VERSION /haproxy/VERSION
@@ -172,6 +173,8 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-haproxy-supervisor.py \
  && python3 /haproxy/scripts/test-haproxy-supervisor-relaunch.py \
  && python3 /haproxy/scripts/test-config-rollback.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-master-reload.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-hapctl.py \
  && python3 /haproxy/scripts/test-cert-write-safety.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
  && python3 /haproxy/scripts/test-waf-body-inspection.py \
