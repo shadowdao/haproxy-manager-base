@@ -245,12 +245,29 @@ output and exit codes:
 | Script | Runs | Changes |
 |--------|------|---------|
 | `clear-ip.sh <IP>` | `hapctl.py clear-ip` | Sends `clear table web key <IP>`; the old `del table` is not a HAProxy command, so the old script never cleared anything and still printed "Successfully cleared". It now exits 1 if HAProxy rejects the command or the IP is still in the table. A key that is not in the table counts as cleared. |
-| `manage-blocked-ips.sh <cmd> [IP]` | `hapctl.py blocked-ips` | It exits 1 (and does not print "Blocked IP" or "Unblocked IP") when HAProxy rejects the runtime change or does not answer in time; the map file is still updated, so the next reload enforces it. `blacklist`, `unblacklist` and `auto-blacklist` now fail visibly, because the `web` table stores no `gpc` counters (HAProxy answers `Unknown data type`). block, unblock and clear hold the reload lock (at most `HAPCTL_LOCK_WAIT`) so that an in-flight reload cannot drop the runtime change. |
-| `show-edge-ip-rates.sh` | its own parser; the socket exchange runs through `hapctl.py raw` | A slow or cut-off answer is now an error instead of a short table. |
+| `manage-blocked-ips.sh <cmd> [IP]` | `hapctl.py blocked-ips` | It exits 1 (and does not print "Blocked IP" or "Unblocked IP") when HAProxy rejects the runtime change or does not answer in time; the map file is still updated, so the next reload enforces it. `blacklist`, `unblacklist` and `auto-blacklist` now fail visibly, because the `web` table stores no `gpc` counters (HAProxy answers `Unknown data type`). block, unblock and clear write the map file under the reload lock (waiting at most `HAPCTL_LOCK_WAIT`) and send the runtime command after releasing it, so an in-flight reload cannot drop the change and a hung worker cannot block reloads. |
+| `show-edge-ip-rates.sh` | its own parser; the socket exchange runs through `hapctl.py raw` | A slow or cut-off answer is now an error instead of a short table. The "Operator actions" footer text changed: it used to suggest `printf ... \| socat stdio` commands and now names `hapctl.py raw --worker [--expect-empty]` and `clear-ip.sh`. |
 
 IP arguments must be a bare IPv4 or IPv6 address (a CIDR network is also accepted
-for block and unblock). Anything else is refused before anything is sent: the IP
-is placed into a CLI command line, where whitespace, `;` and newlines are syntax.
+for block and unblock, but not `/0` and not one with host bits set, such as
+`10.0.0.1/8`). Anything else is refused before anything is sent: the IP is placed
+into a CLI command line, where whitespace, `;` and newlines are syntax. IPs are
+written and sent in canonical form (`2001:0db8::1` becomes `2001:db8::1`, so both
+spellings are one entry). The map file is replaced atomically, keeping its mode and owner.
+
+Which socket each tool talks to:
+
+| Who | Setting | Default |
+|-----|---------|---------|
+| API (`haproxy_cli()`) | none: `/var/run/haproxy.sock` if it exists, else the master socket | `/tmp/haproxy-cli` |
+| `master_reload()`, the cert scripts' reload helper, `hapctl.py` and its shims | `HAPROXY_MASTER_SOCKET` (a test seam; it must match HAProxy's `-S`), or `hapctl.py --socket` | `/tmp/haproxy-cli` |
+| `show-edge-ip-rates.sh` | `HAPROXY_SOCKET`, else `HAPROXY_MASTER_SOCKET` | `/tmp/haproxy-cli` |
+
+`hapctl.py raw` sends ONE command line. HAProxy treats `;` as a command
+separator, so `raw --worker 'a; b'` sends `@1 a; b`: only `a` reaches the
+worker, `b` runs on the master, and `--expect-empty` judges the combined
+answer. Use one call per command. `hapctl.py` exits 0 on success, 1 on any
+failure or subcommand usage error, and 2 for an unknown subcommand.
 For raw access, run `hapctl.py raw [--worker] [--expect-empty] [--timeout S] '<command>'`
 (see `IP_BLOCKING_API.md`).
 
@@ -438,9 +455,11 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_RELOAD_LOCK_WAIT` | Max seconds a non-API caller (cert scripts) waits for the lock | the holder's worst case (~190 s with the defaults) |
 | `HAPROXY_RELOAD_API_LOCK_WAIT` | Max seconds an API request waits for the lock (bounded so a hung master cannot tie up every API thread) | 30 |
 | `HAPROXY_MASTER_SOCKET` | Master CLI socket used for reloads. Must be the `-S` path HAProxy is started with (`spawn_haproxy_master()` and `haproxy-supervisor.sh` use `/tmp/haproxy-cli`, as do the other CLI users); test seam, do not change in deployments | `/tmp/haproxy-cli` |
-| `HAPROXY_CLI_TIMEOUT` | Deadline (seconds, whole exchange) for one runtime CLI command (`add/del/show map`, `show/set/clear table`, ...) from the API and from `scripts/hapctl.py`. A command HAProxy has not finished answering by then is an ERROR, never an empty success | 30 |
+| `HAPROXY_CLI_TIMEOUT` | Deadline (seconds, whole exchange) for one runtime CLI command (`add/del/show map`, `show/set/clear table`, ...) sent by `scripts/hapctl.py` and its shims. A command HAProxy has not finished answering by then is an ERROR, never an empty success | 30 |
+| `HAPROXY_CLI_API_TIMEOUT` | The same deadline for runtime commands sent by the API. Loops over many IPs (`/api/blocked-ips/sync`, `/api/security/clear-expired`) stop at the first timeout and report a partial result | 10 |
 | `HAPROXY_BLOCKED_IPS_MAP` | Map file `manage-blocked-ips.sh` / `hapctl.py blocked-ips` edits (the API always uses `/etc/haproxy/blocked_ips.map`) | `/etc/haproxy/blocked_ips.map` |
-| `HAPCTL_LOCK_WAIT` | Seconds `manage-blocked-ips.sh` block/unblock/clear wait for an in-flight reload (`HAPROXY_RELOAD_LOCK`) before going on without it | 30 |
+| `HAPCTL_LOCK_WAIT` | Seconds `manage-blocked-ips.sh` block/unblock/clear wait for an in-flight reload (`HAPROXY_RELOAD_LOCK`) before writing the map file without it (the runtime command is sent after the lock is released) | 30 |
+| `HAPROXY_SOCKET` | CLI socket read by `show-edge-ip-rates.sh` only (kept from before; falls back to `HAPROXY_MASTER_SOCKET`) | `/tmp/haproxy-cli` |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
 
 ## Non-WHP deployments (standalone edges)

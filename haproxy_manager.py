@@ -2941,9 +2941,33 @@ def sync_blocked_ips():
         # round trip instead of one per IP, and answers the same question for
         # the whole set.
         accepted = 0
+        timed_out = None
         for ip in blocked_ips:
-            if add_ip_to_runtime_map(ip, verify=False):
-                accepted += 1
+            try:
+                if add_ip_to_runtime_map(ip, verify=False, stop_on_timeout=True):
+                    accepted += 1
+            except HaproxyCliTimeout as e:
+                # One unanswered command = the worker is stuck. Waiting the
+                # full budget again for every remaining IP would pin this API
+                # thread for N x the timeout; stop and report what is known.
+                timed_out = e
+                break
+
+        if timed_out is not None:
+            msg = (f'Runtime map sync stopped after a timeout ({accepted}/{len(blocked_ips)} '
+                   f'commands accepted before it): {timed_out}. The map file is updated; '
+                   f'HAProxy applies it on the next reload.')
+            logger.warning(msg)
+            log_operation('sync_blocked_ips', False, msg)
+            return jsonify({
+                'status': 'partial',
+                'message': msg,
+                'total_ips': len(blocked_ips),
+                'accepted_commands': accepted,
+                'map_file_updated': True,
+                'runtime_map_synced': False,
+                'runtime_timeout': True,
+            }), 207
 
         # Ground truth, not a count of commands that did not visibly complain.
         try:
@@ -3061,6 +3085,12 @@ def _haproxy_socket_path():
 # Module-level so the offline contract tests can replace it.
 _cli_send = _hcc.cli_send
 
+# Per-command deadline for runtime CLI calls made by THIS process (API
+# handlers): short, so a hung worker cannot pin a gunicorn thread for long and
+# loops over many IPs stop at the first timeout (see sync_blocked_ips /
+# clear_expired_blocks). The operator tool keeps HAPROXY_CLI_TIMEOUT (30 s).
+HAPROXY_CLI_API_TIMEOUT = _hcc._env_positive_float('HAPROXY_CLI_API_TIMEOUT', 10)
+
 
 def haproxy_cli(command, worker=False, timeout=None, expect_empty=False):
     """Send one runtime-API command and return its response, or raise.
@@ -3083,14 +3113,15 @@ def haproxy_cli(command, worker=False, timeout=None, expect_empty=False):
     `Unknown map identifier.`
 
     A timeout (HAProxy did not close the connection within `timeout`,
-    default HAPROXY_CLI_TIMEOUT = 30 s) raises HaproxyCliTimeout, a
+    default HAPROXY_CLI_API_TIMEOUT = 10 s) raises HaproxyCliTimeout, a
     HaproxyCliError subclass with empty `.responses`. Before 2026-12 socat's
     0.5 s default turned a slow answer into an empty one, which a mutation
     read as SUCCESS. Implementation: haproxy_cli_client.haproxy_cli().
     """
     return _hcc.haproxy_cli(
         command, socket_path=_haproxy_socket_path(), worker=worker,
-        timeout=timeout, expect_empty=expect_empty,
+        timeout=timeout if timeout is not None else HAPROXY_CLI_API_TIMEOUT,
+        expect_empty=expect_empty,
         # Resolved at call time so a replaced module-level _cli_send is used.
         send=lambda c, p, t: _cli_send(c, p, t))
 
@@ -3322,11 +3353,26 @@ def clear_expired_blocks():
 
                 expired_ips = [row[0] for row in cursor.fetchall()]
 
-                # Remove expired IPs
+                # Remove expired IPs from the DB and COMMIT before touching
+                # the runtime map: a CLI call can take up to its timeout, and
+                # holding the SQLite write lock that long blocks every other
+                # writer (block/unblock requests) behind it.
                 for ip in expired_ips:
                     cursor.execute('DELETE FROM blocked_ips WHERE ip_address = ?', (ip,))
-                    if not remove_ip_from_runtime_map(ip):
-                        runtime_failures.append(ip)
+                conn.commit()
+
+        for i, ip in enumerate(expired_ips):
+            try:
+                if not remove_ip_from_runtime_map(ip, stop_on_timeout=True):
+                    runtime_failures.append(ip)
+            except HaproxyCliTimeout as e:
+                # Stop at the first timeout (see sync_blocked_ips); the rest
+                # are reported as not removed from the runtime map.
+                logger.warning("Runtime map unblock stopped after a timeout: %s. %d expired "
+                               "IP(s) stay blocked until the next reload.", e,
+                               len(expired_ips) - i)
+                runtime_failures.extend(expired_ips[i:])
+                break
 
         # Update map file if any IPs were removed
         if expired_ips:
@@ -4619,11 +4665,12 @@ def runtime_map_keys(map_path):
     return keys
 
 
-def add_ip_to_runtime_map(ip_address, verify=True):
+def add_ip_to_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     """Add IP to the running HAProxy's blocked map without a reload.
 
     Returns True only when the entry is verifiably present with the value the
-    config matches on. False means the FILE + reload path is what will enforce
+    config matches on. stop_on_timeout=True re-raises HaproxyCliTimeout (for
+    loops over many IPs, which must stop at the first one). False means the FILE + reload path is what will enforce
     this block -- which it does regardless; see the section comment above.
     """
     try:
@@ -4645,6 +4692,8 @@ def add_ip_to_runtime_map(ip_address, verify=True):
         logger.info(f"Added IP {ip_address} to runtime map (verified={verify})")
         return True
     except HaproxyCliError as e:
+        if stop_on_timeout and isinstance(e, HaproxyCliTimeout):
+            raise  # the caller's loop stops here instead of waiting N times
         logger.warning(
             "Runtime map fast path FAILED for %s: %s. The block is NOT lost -- "
             "%s was rewritten and HAProxy re-reads it on reload -- but it does "
@@ -4656,7 +4705,7 @@ def add_ip_to_runtime_map(ip_address, verify=True):
         return False
 
 
-def remove_ip_from_runtime_map(ip_address, verify=True):
+def remove_ip_from_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     """Remove IP from the running HAProxy's blocked map without a reload.
 
     Returns True only when the key is verifiably gone. `Key not found.` means
@@ -4683,6 +4732,8 @@ def remove_ip_from_runtime_map(ip_address, verify=True):
         logger.info(f"Removed IP {ip_address} from runtime map (verified={verify})")
         return True
     except HaproxyCliError as e:
+        if stop_on_timeout and isinstance(e, HaproxyCliTimeout):
+            raise  # the caller's loop stops here instead of waiting N times
         logger.warning(
             "Runtime map fast path FAILED for %s: %s. The unblock is NOT lost -- "
             "%s was rewritten and HAProxy re-reads it on reload -- but the IP "

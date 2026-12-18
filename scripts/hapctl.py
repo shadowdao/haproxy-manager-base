@@ -29,8 +29,14 @@ Usage:
   truncation); --worker tries `@1 COMMAND` then `COMMAND` and fails if both are
   rejected; --expect-empty treats any text as a rejection (mutations).
 
+  Note: HAProxy treats `;` as a command separator, so `raw --worker 'a; b'`
+  sends `@1 a; b`: only `a` goes to the worker (`b` runs on the MASTER), and
+  --expect-empty judges the combined answer. Send one command per call.
+
 Exit codes: 0 success, 1 failure (rejected command, timeout, unreachable
-socket, invalid argument) or usage error -- the old scripts' codes.
+socket, invalid argument, unreadable map file) or a subcommand's usage error
+-- the old scripts' codes; 2 = unknown hapctl.py subcommand (no subcommand
+at all prints this help and exits 1).
 
 Environment (all optional):
   HAPROXY_MASTER_SOCKET   default socket (test seam; must match haproxy -S)
@@ -47,12 +53,16 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (os.path.dirname(_HERE), '/haproxy'):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# The client next to this script (repo checkout or /haproxy in the image)
+# wins; /haproxy is only a fallback for a copied-out script.
+for _p in ('/haproxy', os.path.dirname(_HERE)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
 import haproxy_cli_client as hcc  # noqa: E402
 
@@ -88,28 +98,41 @@ def raw_write(text):
 _IP_CHARS_RE = re.compile(r'\A[0-9A-Fa-f:.]+(?:/[0-9]{1,3})?\Z')
 
 
-def valid_ip_arg(value, allow_cidr):
+def canonical_ip(value, allow_cidr):
+    """The canonical text form (ipaddress) of a bare IPv4/IPv6 address or,
+    with allow_cidr, a network; None if invalid. So 2001:0db8::1 and
+    2001:db8::1 are one map entry. Networks must not have host bits set
+    (10.0.0.1/8 is refused, not silently widened) and /0 is refused: blocking
+    the whole address family is never what an operator meant."""
     if not isinstance(value, str) or not _IP_CHARS_RE.match(value):
-        return False
+        return None
     try:
         if '/' in value:
             if not allow_cidr:
-                return False
-            ipaddress.ip_network(value, strict=False)
-        else:
-            ipaddress.ip_address(value)
+                return None
+            net = ipaddress.ip_network(value, strict=True)
+            if net.prefixlen == 0:
+                return None
+            return str(net)
+        return str(ipaddress.ip_address(value))
     except ValueError:
-        return False
-    return True
+        return None
+
+
+def valid_ip_arg(value, allow_cidr):
+    return canonical_ip(value, allow_cidr) is not None
 
 
 def require_ip(value, allow_cidr):
-    if valid_ip_arg(value, allow_cidr):
-        return True
+    """Canonical form of `value`, or None after printing why it is refused."""
+    canon = canonical_ip(value, allow_cidr)
+    if canon is not None:
+        return canon
     what = 'IP address or CIDR network' if allow_cidr else 'IP address'
-    err('Error: invalid %s: %r (expected a bare IPv4/IPv6 %s; nothing else is '
-        'sent to HAProxy)' % (what, value, 'address or network' if allow_cidr else 'address'))
-    return False
+    err('Error: invalid %s: %r (expected a bare IPv4/IPv6 %s%s; nothing else is '
+        'sent to HAProxy)' % (what, value, 'address or network' if allow_cidr else 'address',
+                              ' without host bits, not /0' if allow_cidr else ''))
+    return None
 
 
 # ------------------------------------------------------------------ socket
@@ -165,7 +188,8 @@ def cmd_clear_ip(ctx, args):
     if not socket_present(ctx.socket):
         out('Error: HAProxy socket not found at %s' % ctx.socket)
         return 1
-    if not require_ip(ip, allow_cidr=False):
+    ip = require_ip(ip, allow_cidr=False)
+    if ip is None:
         return 1
     try:
         proc = ctx.cli('show proc', worker=False)
@@ -213,10 +237,14 @@ def _lock_wait():
 
 class _map_change_lock:
     """Hold the reload lock (the flock master_reload() and the shell
-    haproxy_master_reload() take) while the map FILE and the RUNTIME map are
-    changed. Without it a reload in flight can parse the file before our write
-    while our runtime `add map` still lands in the outgoing worker: the new
-    worker then serves without the entry until the next reload. Bounded: if a
+    haproxy_master_reload() take) while the map FILE is changed; the RUNTIME
+    command is sent after releasing it. Without the lock a reload in flight
+    can parse the file before our write while our runtime `add map` still
+    lands in the outgoing worker: the new worker then serves without the entry
+    until the next reload. With it, any reload either finished before our
+    write or starts after it (and reads the new file), so the runtime call
+    itself needs no lock -- and must not hold one: a hung worker would
+    otherwise block every reload for up to HAPROXY_CLI_TIMEOUT. Bounded: if a
     reload holds the lock longer than HAPCTL_LOCK_WAIT, warn and go on (the
     file is still written, so any later reload enforces it) -- the old script
     never waited at all. Never writes to the lock file (it holds
@@ -257,22 +285,76 @@ class _map_change_lock:
         return False
 
 
+def _line_key(line):
+    """Canonical key of a map-file line (first field), or the raw field."""
+    fields = line.split()
+    if not fields or fields[0].startswith('#'):
+        return None
+    try:
+        if '/' in fields[0]:
+            return str(ipaddress.ip_network(fields[0], strict=False))
+        return str(ipaddress.ip_address(fields[0]))
+    except ValueError:
+        return fields[0]
+
+
 def _map_line_matches(line, ip):
-    # The old `grep -qE "^${re}([[:space:]]|$)"`: the key, then whitespace or EOL.
-    return line == ip or (line.startswith(ip) and line[len(ip):len(ip) + 1] in (' ', '\t', '\n', '\r', '\v', '\f'))
+    # The old `grep -qE "^${re}([[:space:]]|$)"` (the key, then whitespace or
+    # EOL), compared in canonical form so 2001:0db8::1 matches 2001:db8::1.
+    return _line_key(line) == ip
+
+
+class MapFileError(Exception):
+    pass
 
 
 def _read_lines(path):
     try:
-        with open(path) as fh:
+        with open(path, encoding='utf-8') as fh:
             return fh.read().splitlines(True)
     except FileNotFoundError:
         return []
+    except (OSError, UnicodeDecodeError) as e:
+        raise MapFileError('cannot read map file %s: %s' % (path, e))
 
 
 def _write_file(path, text):
-    with open(path, 'w') as fh:
-        fh.write(text)
+    """Replace `path` atomically (temp file in the same directory, fsync,
+    rename) keeping its mode and owner, like the old `sed -i`. A reader (or a
+    reload parsing the map) never sees a half-written file."""
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        st = os.stat(path)
+        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode, owner = 0o666 & ~umask, None
+    except OSError as e:
+        raise MapFileError('cannot stat map file %s: %s' % (path, e))
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix='.%s.' % os.path.basename(path))
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        if owner is not None:
+            try:
+                os.chown(tmp, *owner)
+            except PermissionError:
+                pass
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as e:
+        raise MapFileError('cannot write map file %s: %s' % (path, e))
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _runtime_failed(action, e, map_file):
@@ -338,31 +420,34 @@ def cmd_blocked_ips(ctx, args):
     if not os.path.isfile(map_file):
         try:
             _write_file(map_file, MAP_HEADER)
-        except OSError as e:
-            err('%s: %s' % (map_file, e.strerror))
+        except MapFileError as e:
+            err('Warning: %s' % e)
 
     if sub in _NEEDS_IP:
         if not ip:
             out('Usage: %s %s IP_ADDRESS' % (ctx.prog, sub))
             return 1
-        if not require_ip(ip, allow_cidr=sub in ('block', 'unblock')):
+        ip = require_ip(ip, allow_cidr=sub in ('block', 'unblock'))
+        if ip is None:
             return 1
 
     try:
         if sub == 'block':
+            # File under the reload lock, runtime call after releasing it:
+            # see _map_change_lock().
             with _map_change_lock():
                 lines = _read_lines(map_file)
                 if not any(_map_line_matches(l, ip) for l in lines):
                     # (the old `echo >>` glued the entry onto a last line
                     # that had no newline)
-                    sep = '\n' if lines and not lines[-1].endswith('\n') else ''
-                    with open(map_file, 'a') as fh:
-                        fh.write('%s%s %s\n' % (sep, ip, MAP_VALUE))
-                try:
-                    raw_write(ctx.cli('add map %s %s %s' % (map_file, ip, MAP_VALUE),
-                                      expect_empty=True))
-                except hcc.HaproxyCliError as e:
-                    return _runtime_failed('Adding %s' % ip, e, map_file)
+                    if lines and not lines[-1].endswith('\n'):
+                        lines[-1] += '\n'
+                    _write_file(map_file, ''.join(lines) + '%s %s\n' % (ip, MAP_VALUE))
+            try:
+                raw_write(ctx.cli('add map %s %s %s' % (map_file, ip, MAP_VALUE),
+                                  expect_empty=True))
+            except hcc.HaproxyCliError as e:
+                return _runtime_failed('Adding %s' % ip, e, map_file)
             out('Blocked IP: %s' % ip)
             return 0
 
@@ -372,15 +457,17 @@ def cmd_blocked_ips(ctx, args):
                 kept = [l for l in lines if not _map_line_matches(l, ip)]
                 if kept != lines:
                     _write_file(map_file, ''.join(kept))
-                try:
-                    raw_write(ctx.cli('del map %s %s' % (map_file, ip), expect_empty=True))
-                except hcc.HaproxyCliError as e:
-                    # "Key not found." = the runtime map already lacks it: the
-                    # requested end state. Printed as the old script did.
-                    if e.responses and any(b.startswith('Key not found') for b in e.responses):
-                        out(e.responses[0] + '\n')
-                    else:
-                        return _runtime_failed('Removing %s' % ip, e, map_file)
+            try:
+                raw_write(ctx.cli('del map %s %s' % (map_file, ip), expect_empty=True))
+            except hcc.HaproxyCliError as e:
+                # "Key not found." = the runtime map already lacks it: the
+                # requested end state. Printed as the old script did (on a
+                # stats socket it is the bare form's answer, not the first).
+                found = [b for b in e.responses if b.startswith('Key not found')]
+                if found:
+                    out(found[0] + '\n')
+                else:
+                    return _runtime_failed('Removing %s' % ip, e, map_file)
             out('Unblocked IP: %s' % ip)
             return 0
 
@@ -404,12 +491,12 @@ def cmd_blocked_ips(ctx, args):
         if sub == 'clear':
             out('Clearing all blocked IPs...')
             with _map_change_lock():
-                try:
-                    raw_write(ctx.cli('clear map %s' % map_file, expect_empty=True))
-                    failure = None
-                except hcc.HaproxyCliError as e:
-                    failure = e
                 _write_file(map_file, MAP_HEADER)
+            try:
+                raw_write(ctx.cli('clear map %s' % map_file, expect_empty=True))
+                failure = None
+            except hcc.HaproxyCliError as e:
+                failure = e
             if failure is not None:
                 return _runtime_failed('Clearing', failure, map_file)
             out('All IPs unblocked')
@@ -443,6 +530,9 @@ def cmd_blocked_ips(ctx, args):
             return 0
     except hcc.HaproxyCliError as e:
         err('ERROR: %s' % e)
+        return 1
+    except MapFileError as e:
+        err('Error: %s' % e)
         return 1
 
     for line in USAGE_LINES:

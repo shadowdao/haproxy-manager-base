@@ -31,6 +31,8 @@ Rules (unchanged from the stick-table / runtime-map incidents):
     any text is a rejection; a timeout raises.
 """
 
+import errno
+import math
 import os
 import socket
 import time
@@ -47,7 +49,8 @@ def _env_positive_float(name, default):
         value = float(os.environ.get(name, default))
     except (TypeError, ValueError):
         return float(default)
-    return value if value > 0 else float(default)
+    # inf/nan would turn the deadline into "wait forever" or a crash.
+    return value if math.isfinite(value) and value > 0 else float(default)
 
 
 # Whole-exchange deadline for one runtime command when the caller passes no
@@ -152,13 +155,25 @@ def cli_send(command, socket_path, timeout):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(max(timeout, 0.001))
-        try:
-            sock.connect(socket_path)
-        except socket.timeout:
-            raise timed_out('connect')
-        except OSError as e:
-            raise HaproxyCliError('cannot connect to HAProxy CLI socket %s: %s'
-                                  % (socket_path, e))
+        while True:
+            try:
+                sock.connect(socket_path)
+                break
+            except socket.timeout:
+                raise timed_out('connect')
+            except OSError as e:
+                # EAGAIN: the listener's accept backlog is full (a burst of
+                # clients, or HAProxy busy). Transient: retry until the deadline.
+                if e.errno == errno.EAGAIN and time.monotonic() < deadline:
+                    sock.close()
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(max(deadline - time.monotonic(), 0.001))
+                    continue
+                if e.errno == errno.EAGAIN:
+                    raise timed_out('connect (accept backlog full)')
+                raise HaproxyCliError('cannot connect to HAProxy CLI socket %s: %s'
+                                      % (socket_path, e))
         try:
             sock.sendall((command + '\n').encode('utf-8'))
             # Half-close like socat does: the request is complete.

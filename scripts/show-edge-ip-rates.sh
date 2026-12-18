@@ -40,7 +40,8 @@
 #
 # ENVIRONMENT
 #   SHOW_ALL=1               same as --all
-#   HAPROXY_SOCKET=<path>    override the CLI socket (default /tmp/haproxy-cli)
+#   HAPROXY_SOCKET=<path>    override the CLI socket (default: $HAPROXY_MASTER_SOCKET,
+#                            else /tmp/haproxy-cli)
 #   HAPROXY_TABLE_DUMP=<file>
 #                            parse a previously captured `show table web` dump
 #                            from a file instead of talking to the socket.
@@ -58,7 +59,7 @@
 
 set -euo pipefail
 
-SOCKET="${HAPROXY_SOCKET:-/tmp/haproxy-cli}"
+SOCKET="${HAPROXY_SOCKET:-${HAPROXY_MASTER_SOCKET:-/tmp/haproxy-cli}}"
 TABLE="web"
 
 # Fields this script expects the `web` stick table to store. Keep on ONE line

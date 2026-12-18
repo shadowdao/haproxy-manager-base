@@ -418,8 +418,10 @@ class TestToolBlockedIps(Fixture):
         for ip in ('10.0.0.0/8', '2001:db8::1', '2001:db8::/32', '::ffff:192.0.2.1'):
             rc, out, err = self.run_script('manage-blocked-ips.sh', 'block', ip)
             self.assertEqual(rc, 0, err)
+        import ipaddress
         self.assertEqual([k for k, _ in self.fake.map],
-                         ['10.0.0.0/8', '2001:db8::1', '2001:db8::/32', '::ffff:192.0.2.1'])
+                         ['10.0.0.0/8', '2001:db8::1', '2001:db8::/32',
+                          str(ipaddress.ip_address('::ffff:192.0.2.1'))])
 
     def test_block_rejected_by_haproxy_fails_but_keeps_the_file(self):
         """Old: printed 'Unknown map identifier...' then 'Blocked IP', exit 0."""
@@ -733,6 +735,263 @@ class TestShowEdgeIpRates(Fixture):
         rc, out, err = self.run_script('show-edge-ip-rates.sh')
         self.assertEqual(rc, 0, err)
         self.assertIn('(show table web)', out)
+
+
+
+# ===========================================================================
+# Review round (db7bbd6): bounded API loops, lock scope, transport edges
+# ===========================================================================
+class ApiFixture(Fixture):
+    """haproxy_manager endpoints against the fake, with a temp DB."""
+
+    def setUp(self):
+        super().setUp()
+        import sqlite3
+        self.db = os.path.join(self.tmp, 'cfg.db')
+        with sqlite3.connect(self.db) as c:
+            c.execute('CREATE TABLE blocked_ips (id INTEGER PRIMARY KEY, ip_address TEXT '
+                      'UNIQUE NOT NULL, reason TEXT, blocked_at TIMESTAMP, blocked_by TEXT, '
+                      'expiry_time TEXT)')
+        patches = {'DB_FILE': self.db, 'HAPROXY_SOCKET_PATH': self.sock, 'API_KEY': None,
+                   'BLOCKED_IPS_MAP_PATH': self.map,
+                   'update_blocked_ips_map': lambda *a, **k: True,
+                   'HAPROXY_CLI_API_TIMEOUT': 1}
+        for name, value in patches.items():
+            missing = object()
+            old = getattr(hm, name, missing)
+            setattr(hm, name, value)
+            self.addCleanup((lambda n, o: (lambda: hm.__dict__.pop(n, None) if o is missing
+                                           else setattr(hm, n, o)))(name, old))
+        # Keep the red run (old code, no API budget) bounded too.
+        saved = hcc.DEFAULT_CLI_TIMEOUT
+        hcc.DEFAULT_CLI_TIMEOUT = 1
+        self.addCleanup(setattr, hcc, 'DEFAULT_CLI_TIMEOUT', saved)
+        real_open = open
+
+        def redirecting_open(path, *a, **kw):
+            if isinstance(path, str) and path.startswith('/var/log/'):
+                path = os.path.join(self.tmp, os.path.basename(path))
+            return real_open(path, *a, **kw)
+        hm.open = redirecting_open
+        self.addCleanup(lambda: hm.__dict__.pop('open', None))
+        self.client = hm.app.test_client()
+
+    def add_rows(self, ips, expired=False):
+        import sqlite3
+        with sqlite3.connect(self.db) as c:
+            for ip in ips:
+                c.execute('INSERT INTO blocked_ips (ip_address, expiry_time) VALUES (?, ?)',
+                          (ip, '2000-01-01T00:00:00' if expired else None))
+
+
+class TestApiLoopsStopOnFirstTimeout(ApiFixture):
+
+    def test_sync_stops_after_the_first_timeout(self):
+        self.start(hang=('add map',))
+        ips = ['192.0.2.%d' % i for i in range(1, 7)]
+        self.add_rows(ips)
+        t0 = time.monotonic()
+        r = self.client.post('/api/blocked-ips/sync')
+        elapsed = time.monotonic() - t0
+        adds = [c for c in self.fake.commands if 'add map' in c]
+        self.assertEqual(len(adds), 1, 'kept sending after a timeout: %r' % adds)
+        self.assertLess(elapsed, 4)
+        self.assertEqual(r.status_code, 207, r.get_json())
+        body = r.get_json()
+        self.assertFalse(body['runtime_map_synced'])
+        self.assertTrue(body.get('runtime_timeout'))
+
+    def test_api_calls_use_the_short_budget(self):
+        self.start(hang=('add map',))
+        saved = hcc.DEFAULT_CLI_TIMEOUT
+        hcc.DEFAULT_CLI_TIMEOUT = 30          # the operator-tool default
+        self.addCleanup(setattr, hcc, 'DEFAULT_CLI_TIMEOUT', saved)
+        t0 = time.monotonic()
+        self.assertFalse(hm.add_ip_to_runtime_map('192.0.2.1'))
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_clear_expired_stops_after_the_first_timeout(self):
+        self.start(hang=('del map',))
+        ips = ['192.0.2.%d' % i for i in range(1, 7)]
+        self.add_rows(ips, expired=True)
+        t0 = time.monotonic()
+        r = self.client.post('/api/security/clear-expired')
+        self.assertLess(time.monotonic() - t0, 4)
+        dels = [c for c in self.fake.commands if 'del map' in c]
+        self.assertEqual(len(dels), 1, dels)
+        body = r.get_json()
+        self.assertEqual(body['status'], 'partial', body)
+        self.assertEqual(sorted(body['runtime_map_failures']), sorted(ips))
+        self.assertEqual(sorted(body['cleared_ips']), sorted(ips))
+
+    def test_clear_expired_runtime_calls_run_after_the_commit(self):
+        import sqlite3
+        self.start()
+        self.add_rows(['192.0.2.1', '192.0.2.2'], expired=True)
+        seen = []
+
+        def probe(ip, *a, **kw):
+            with sqlite3.connect(self.db, timeout=0) as c:
+                try:
+                    c.execute("INSERT INTO blocked_ips (ip_address) VALUES ('198.51.100.9')")
+                    c.execute("DELETE FROM blocked_ips WHERE ip_address = '198.51.100.9'")
+                    left = c.execute('SELECT COUNT(*) FROM blocked_ips WHERE ip_address IN '
+                                     "('192.0.2.1','192.0.2.2')").fetchone()[0]
+                    seen.append(('ok', left))
+                except sqlite3.OperationalError as e:
+                    seen.append(('locked', str(e)))
+            return True
+        old = hm.remove_ip_from_runtime_map
+        hm.remove_ip_from_runtime_map = probe
+        self.addCleanup(setattr, hm, 'remove_ip_from_runtime_map', old)
+        r = self.client.post('/api/security/clear-expired')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(seen, [('ok', 0), ('ok', 0)],
+                         'runtime call ran inside the open SQLite write transaction')
+
+
+class TestToolReviewFixes(Fixture):
+
+    def test_lock_is_not_held_across_the_runtime_call(self):
+        self.start(hang=('add map',))
+        env = dict(self.env, HAPROXY_CLI_TIMEOUT='4')
+        p = subprocess.Popen([os.path.join(SCRIPTS, 'manage-blocked-ips.sh'), 'block',
+                              '192.0.2.10'], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        deadline = time.monotonic() + 5
+        while not any('add map' in c for c in self.fake.commands):
+            self.assertLess(time.monotonic(), deadline, 'add map never sent')
+            time.sleep(0.05)
+        fd = os.open(self.lockfile, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.fail('the reload lock is held while waiting for the runtime answer')
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertIn('192.0.2.10 1', self.map_file())
+
+    def test_adjacent_client_module_wins_over_haproxy_dir(self):
+        src = open(os.path.join(SCRIPTS, 'hapctl.py')).read()
+        head = src.split('import haproxy_cli_client as hcc')[0]
+        code = ('import sys\n__file__ = %r\n' % os.path.join(SCRIPTS, 'hapctl.py')) + head + \
+            '\nprint(sys.path[0])\n'
+        p = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+        self.assertEqual(p.stdout.strip(), MODULE_DIR, p.stderr)
+
+    def test_connect_retries_while_the_backlog_is_full(self):
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(self.sock)
+        srv.listen(0)
+        self.addCleanup(srv.close)
+        fillers = []
+        while True:                      # fill the accept backlog
+            c = socket.socket(socket.AF_UNIX)
+            c.setblocking(False)
+            try:
+                c.connect(self.sock)
+                fillers.append(c)
+            except BlockingIOError:
+                c.close()
+                break
+            if len(fillers) > 64:
+                self.skipTest('could not fill the AF_UNIX backlog')
+
+        def drain():
+            time.sleep(0.5)
+            for f in fillers:
+                f.close()
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    data = conn.recv(100)
+                    if data.startswith(b'show proc'):
+                        conn.sendall(b'ok\n')
+                        return
+        threading.Thread(target=drain, daemon=True).start()
+        self.assertEqual(hcc.cli_send('show proc', self.sock, 5), 'ok\n')
+
+    def test_non_finite_timeout_env_is_ignored(self):
+        for bad in ('inf', 'nan', '-inf', '1e999'):
+            os.environ['HAPCTL_TEST_T'] = bad
+            try:
+                self.assertEqual(hcc._env_positive_float('HAPCTL_TEST_T', 30), 30.0, bad)
+            finally:
+                del os.environ['HAPCTL_TEST_T']
+
+    def test_unblock_key_not_found_on_a_stats_socket(self):
+        self.start(mode='stats')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '192.0.2.99')
+        self.assertEqual((rc, out), (0, 'Key not found.\n\nUnblocked IP: 192.0.2.99\n'), err)
+
+    def test_ips_are_canonicalised(self):
+        self.start()
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'block', '2001:0db8:0::1')
+        self.assertEqual((rc, out), (0, '\nBlocked IP: 2001:db8::1\n'), err)
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'block', '2001:db8::1')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.map_file().count('2001:db8::1 1\n'), 1, self.map_file())
+        self.assertNotIn('0db8', self.map_file())
+        self.assertEqual({k for k, _ in self.fake.map}, {'2001:db8::1'})
+
+    def test_unblock_matches_a_non_canonical_file_entry(self):
+        self.start()
+        with open(self.map, 'w') as fh:
+            fh.write('# x\n2001:0db8::1 1\n192.0.2.7 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::1')
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.map_file(), '# x\n192.0.2.7 1\n')
+
+    def test_zero_prefix_and_host_bits_are_refused(self):
+        self.start()
+        for bad in ('0.0.0.0/0', '::/0', '10.0.0.1/8', '2001:db8::1/32'):
+            rc, out, err = self.run_script('manage-blocked-ips.sh', 'block', bad)
+            self.assertEqual(rc, 1, bad)
+            self.assertIn('invalid IP', err, bad)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_map_file_is_replaced_atomically_keeping_its_mode(self):
+        self.start()
+        with open(self.map, 'w') as fh:
+            fh.write('# x\n192.0.2.7 1\n')
+        os.chmod(self.map, 0o640)
+        ino = os.stat(self.map).st_ino
+        rc, _, err = self.run_script('manage-blocked-ips.sh', 'unblock', '192.0.2.7')
+        self.assertEqual(rc, 0, err)
+        st = os.stat(self.map)
+        self.assertEqual(st.st_mode & 0o777, 0o640)
+        self.assertNotEqual(st.st_ino, ino, 'rewritten in place, not replaced')
+        self.assertEqual([f for f in os.listdir(self.tmp) if f.startswith('.blocked')], [])
+
+    def test_bad_map_file_is_a_clean_error(self):
+        self.start()
+        with open(self.map, 'wb') as fh:
+            fh.write(b'# \xff\xfe broken\n')
+        for sub in ('block', 'unblock'):
+            rc, out, err = self.run_script('manage-blocked-ips.sh', sub, '192.0.2.10')
+            self.assertEqual(rc, 1, (sub, out, err))
+            self.assertNotIn('Traceback', err)
+            self.assertIn('Error:', err)
+        os.remove(self.map)
+        os.mkdir(self.map)
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'block', '192.0.2.10')
+        self.assertEqual(rc, 1)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_show_edge_honours_master_socket_env(self):
+        self.start()
+        self.fake.table['192.0.2.5'] = 9
+        env = dict(self.env)
+        env.pop('HAPROXY_SOCKET')
+        p = subprocess.run([os.path.join(SCRIPTS, 'show-edge-ip-rates.sh')], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('192.0.2.5', p.stdout)
 
 
 class TestNoBareSocat(unittest.TestCase):
