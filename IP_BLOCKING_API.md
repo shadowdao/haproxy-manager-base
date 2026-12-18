@@ -509,8 +509,8 @@ curl -X POST http://localhost:8000/api/blocked-ips/sync \
 For advanced users, you can interact directly with HAProxy's runtime API:
 
 Three things about these commands are easy to get wrong, and each one fails
-**silently** (socat exits 0 either way — the rejection, if any, is only in the
-response body):
+**silently** (the socket exchange succeeds either way — the rejection, if any,
+is only in the response body):
 
 * `/tmp/haproxy-cli` is HAProxy's **master** CLI socket. Map commands are
   worker commands and need the `@1` prefix. Without it the reply is
@@ -523,24 +523,29 @@ response body):
   `map_ip(...,0) -m int gt 0`, so a valueless entry does not block. (`add map`
   with no value is rejected: `'add map' expects three parameters ...`.)
 
+A fourth, since 2026.12.2: `socat stdio` gives up 0.5 s after sending and
+returns an EMPTY answer with exit 0 when the worker is slower than that, and a
+successful mutation's answer is also empty. Use the operator tool instead: it
+reads the answer until HAProxy closes the connection (deadline
+`HAPROXY_CLI_TIMEOUT`, 30 s), adds `@1`, and exits 1 on a rejection or a
+timeout:
+
 ```bash
 MAP=/etc/haproxy/blocked_ips.map
+HAPCTL=/haproxy/scripts/hapctl.py
 
-# Add IP to runtime (immediate effect)
-echo "@1 add map $MAP 192.168.1.100 1" | socat stdio /tmp/haproxy-cli
+# Block / unblock (file + runtime, serialized with reloads):
+/haproxy/scripts/manage-blocked-ips.sh block 192.168.1.100
+/haproxy/scripts/manage-blocked-ips.sh unblock 192.168.1.100
+/haproxy/scripts/manage-blocked-ips.sh list
 
-# Remove IP from runtime
-echo "@1 del map $MAP 192.168.1.100" | socat stdio /tmp/haproxy-cli
-
-# Confirm what actually happened (do not trust the exit status)
-echo "@1 get map $MAP 192.168.1.100" | socat stdio /tmp/haproxy-cli
-
-# Clear all blocked IPs from runtime
-echo "@1 clear map $MAP" | socat stdio /tmp/haproxy-cli
-
-# Show all runtime map entries, and the map ids currently in use
-echo "@1 show map $MAP" | socat stdio /tmp/haproxy-cli
-echo "@1 show map" | socat stdio /tmp/haproxy-cli
+# Raw runtime commands (--expect-empty for mutations: any text = rejection)
+$HAPCTL raw --worker --expect-empty "add map $MAP 192.168.1.100 1"
+$HAPCTL raw --worker --expect-empty "del map $MAP 192.168.1.100"
+$HAPCTL raw --worker "get map $MAP 192.168.1.100"      # confirm what happened
+$HAPCTL raw --worker --expect-empty "clear map $MAP"
+$HAPCTL raw --worker "show map $MAP"
+$HAPCTL raw --worker "show map"                        # map ids currently in use
 ```
 
 The runtime map is a **fast path only**. `/etc/haproxy/blocked_ips.map` is

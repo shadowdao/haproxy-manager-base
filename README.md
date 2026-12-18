@@ -228,6 +228,32 @@ success, because socat exits 0 either way.
   one verified reload attempt (at most 10 s for the lock plus one reload,
   normally under 2 s) before answering; their response does not depend on it.
 
+## Operator scripts (runtime CLI)
+
+Inside the container, `scripts/hapctl.py` is the one tool for HAProxy runtime
+state. It uses the same client as the API (`haproxy_cli_client.py`): it adds
+the `@1` worker prefix on the master socket (`/tmp/haproxy-cli`, falling back
+to the bare command on a plain stats socket), reads each answer until HAProxy
+closes the connection (deadline `HAPROXY_CLI_TIMEOUT`), and judges the answer
+BODY. The old scripts piped into `socat stdio`, which exits 0 for a rejected
+command and returns an EMPTY answer after 0.5 s when the worker is slow, and an
+empty answer is also what a successful `add map` looks like.
+
+The existing scripts are kept as thin shims, with the same arguments, usage text,
+output and exit codes:
+
+| Script | Runs | Changes |
+|--------|------|---------|
+| `clear-ip.sh <IP>` | `hapctl.py clear-ip` | Sends `clear table web key <IP>`; the old `del table` is not a HAProxy command, so the old script never cleared anything and still printed "Successfully cleared". It now exits 1 if HAProxy rejects the command or the IP is still in the table. A key that is not in the table counts as cleared. |
+| `manage-blocked-ips.sh <cmd> [IP]` | `hapctl.py blocked-ips` | It exits 1 (and does not print "Blocked IP" or "Unblocked IP") when HAProxy rejects the runtime change or does not answer in time; the map file is still updated, so the next reload enforces it. `blacklist`, `unblacklist` and `auto-blacklist` now fail visibly, because the `web` table stores no `gpc` counters (HAProxy answers `Unknown data type`). block, unblock and clear hold the reload lock (at most `HAPCTL_LOCK_WAIT`) so that an in-flight reload cannot drop the runtime change. |
+| `show-edge-ip-rates.sh` | its own parser; the socket exchange runs through `hapctl.py raw` | A slow or cut-off answer is now an error instead of a short table. |
+
+IP arguments must be a bare IPv4 or IPv6 address (a CIDR network is also accepted
+for block and unblock). Anything else is refused before anything is sent: the IP
+is placed into a CLI command line, where whitespace, `;` and newlines are syntax.
+For raw access, run `hapctl.py raw [--worker] [--expect-empty] [--timeout S] '<command>'`
+(see `IP_BLOCKING_API.md`).
+
 ## New Certificate Management Endpoints
 
 ### Request Certificate Generation
@@ -412,6 +438,9 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_RELOAD_LOCK_WAIT` | Max seconds a non-API caller (cert scripts) waits for the lock | the holder's worst case (~190 s with the defaults) |
 | `HAPROXY_RELOAD_API_LOCK_WAIT` | Max seconds an API request waits for the lock (bounded so a hung master cannot tie up every API thread) | 30 |
 | `HAPROXY_MASTER_SOCKET` | Master CLI socket used for reloads. Must be the `-S` path HAProxy is started with (`spawn_haproxy_master()` and `haproxy-supervisor.sh` use `/tmp/haproxy-cli`, as do the other CLI users); test seam, do not change in deployments | `/tmp/haproxy-cli` |
+| `HAPROXY_CLI_TIMEOUT` | Deadline (seconds, whole exchange) for one runtime CLI command (`add/del/show map`, `show/set/clear table`, ...) from the API and from `scripts/hapctl.py`. A command HAProxy has not finished answering by then is an ERROR, never an empty success | 30 |
+| `HAPROXY_BLOCKED_IPS_MAP` | Map file `manage-blocked-ips.sh` / `hapctl.py blocked-ips` edits (the API always uses `/etc/haproxy/blocked_ips.map`) | `/etc/haproxy/blocked_ips.map` |
+| `HAPCTL_LOCK_WAIT` | Seconds `manage-blocked-ips.sh` block/unblock/clear wait for an in-flight reload (`HAPROXY_RELOAD_LOCK`) before going on without it | 30 |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
 
 ## Non-WHP deployments (standalone edges)

@@ -21,6 +21,8 @@ import re
 import fcntl
 import contextlib
 
+import haproxy_cli_client as _hcc
+
 # ---------------------------------------------------------------------------
 # Bounded subprocess execution (incident 2026-07-07)
 # ---------------------------------------------------------------------------
@@ -3033,20 +3035,14 @@ STICK_TABLE_FIELD_CONTRACT = {
 # Metadata every stick-table entry carries regardless of the `store` clause.
 STICK_TABLE_ENTRY_META = ('key', 'use', 'exp', 'shard')
 
-# HAProxy answers a rejected runtime command in the response body and the
-# socket still closes 0. These are the prefixes it uses.
-_HAPROXY_CLI_ERROR_MARKERS = (
-    'Unknown command',
-    'No such table',
-    # `add map #0 ...` / `get map /etc/haproxy/nope.map ...` -- captured
-    # verbatim from HAProxy 3.0.11 on the live edge.
-    'Unknown map identifier',
-    'Key not found',
-    'Permission denied',
-    "Can't find the specified process",
-    'unknown process',
-    'Missing ',
-)
+# The runtime-API client lives in haproxy_cli_client.py (shared with the
+# operator tool scripts/hapctl.py). These names are re-exported so every
+# existing caller and test keeps working: _HAPROXY_CLI_ERROR_MARKERS,
+# HaproxyCliError, _cli_response_is_error, _cli_send, haproxy_cli.
+_HAPROXY_CLI_ERROR_MARKERS = _hcc.CLI_ERROR_MARKERS
+HaproxyCliError = _hcc.HaproxyCliError
+HaproxyCliTimeout = _hcc.HaproxyCliTimeout
+_cli_response_is_error = _hcc.response_is_error
 
 _STICK_TABLE_TOKEN_RE = re.compile(r'^([a-z_][a-z0-9_]*)(?:\(([^)]*)\))?=(.*)$')
 _STICK_TABLE_HEADER_RE = re.compile(
@@ -3054,41 +3050,16 @@ _STICK_TABLE_HEADER_RE = re.compile(
     r'size:\s*(?P<size>\d+),\s*used:\s*(?P<used>\d+)')
 
 
-class HaproxyCliError(RuntimeError):
-    """A runtime-API command was rejected, timed out, or answered nothing.
-
-    Exists so a rejected command cannot be mistaken for an empty result. That
-    distinction is the whole point of this module's stick-table code.
-
-    `.responses` holds the raw, stripped response body of every attempt, so a
-    caller can tell one rejection apart from another (`del map` answering
-    "Key not found." is a no-op, not a failure) without regex-matching the
-    formatted message.
-    """
-
-    responses = ()
-
-
 def _haproxy_socket_path():
     return HAPROXY_SOCKET_PATH if os.path.exists(HAPROXY_SOCKET_PATH) else '/tmp/haproxy-cli'
 
 
-def _cli_response_is_error(text):
-    if text is None:
-        return True
-    head = text.lstrip()
-    return any(head.startswith(marker) for marker in _HAPROXY_CLI_ERROR_MARKERS)
-
-
-def _cli_send(command, socket_path, timeout):
-    proc = subprocess.run(
-        ['socat', 'stdio', socket_path],
-        input=command + '\n', capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise HaproxyCliError(
-            'socat failed talking to %s (exit %d): %s'
-            % (socket_path, proc.returncode, (proc.stderr or '').strip()))
-    return proc.stdout
+# Transport for haproxy_cli(): talks to the socket directly and reads the
+# answer to EOF under a deadline (see haproxy_cli_client.py for why socat
+# could not: its timeouts exit 0 with an empty or partial body, which a
+# mutation read as success). Raises HaproxyCliTimeout / HaproxyCliError.
+# Module-level so the offline contract tests can replace it.
+_cli_send = _hcc.cli_send
 
 
 def haproxy_cli(command, worker=False, timeout=None, expect_empty=False):
@@ -3103,38 +3074,25 @@ def haproxy_cli(command, worker=False, timeout=None, expect_empty=False):
 
     `expect_empty=True` is for MUTATING commands (add/del/clear map, set map).
     HAProxy answers those with nothing at all on success, so the rule inverts:
-    an empty body is the success, and ANY non-empty body is a rejection. That
-    is deliberately stricter than matching _HAPROXY_CLI_ERROR_MARKERS -- the
-    marker list can only ever recognise the rejections someone has already
-    seen, and a mutation that prints anything has not done what was asked. Two
-    real examples this catches that the marker list did not:
-    `'add map' expects three parameters ...` and `Unknown map identifier.`
+    a COMPLETE empty body is the success, and ANY non-empty body is a
+    rejection. That is deliberately stricter than matching
+    _HAPROXY_CLI_ERROR_MARKERS -- the marker list can only ever recognise the
+    rejections someone has already seen, and a mutation that prints anything
+    has not done what was asked. Two real examples this catches that the
+    marker list did not: `'add map' expects three parameters ...` and
+    `Unknown map identifier.`
+
+    A timeout (HAProxy did not close the connection within `timeout`,
+    default HAPROXY_CLI_TIMEOUT = 30 s) raises HaproxyCliTimeout, a
+    HaproxyCliError subclass with empty `.responses`. Before 2026-12 socat's
+    0.5 s default turned a slow answer into an empty one, which a mutation
+    read as SUCCESS. Implementation: haproxy_cli_client.haproxy_cli().
     """
-    socket_path = _haproxy_socket_path()
-    timeout = timeout if timeout is not None else DEFAULT_SUBPROCESS_TIMEOUT
-    attempts = (['@1 ' + command, command] if worker else [command])
-    failures = []
-    bodies = []
-    for attempt in attempts:
-        try:
-            out = _cli_send(attempt, socket_path, timeout)
-        except subprocess.TimeoutExpired:
-            raise HaproxyCliError('timed out after %ss running %r on %s'
-                                  % (timeout, attempt, socket_path))
-        body = out.strip()
-        if expect_empty:
-            if not body:
-                return out
-        elif body and not _cli_response_is_error(out):
-            return out
-        bodies.append(body)
-        failures.append('%r -> %r' % (attempt, body[:200] or '<empty response>'))
-    error = HaproxyCliError(
-        'HAProxy rejected %r on %s (socat exited 0 -- the rejection is in the '
-        'response body, which is exactly why this is checked): %s'
-        % (command, socket_path, '; '.join(failures)))
-    error.responses = tuple(bodies)
-    raise error
+    return _hcc.haproxy_cli(
+        command, socket_path=_haproxy_socket_path(), worker=worker,
+        timeout=timeout, expect_empty=expect_empty,
+        # Resolved at call time so a replaced module-level _cli_send is used.
+        send=lambda c, p, t: _cli_send(c, p, t))
 
 
 def parse_stick_table_entry(line):
@@ -4647,7 +4605,10 @@ def runtime_map_keys(map_path):
         out = haproxy_cli('show map %s' % map_path, worker=True)
     except HaproxyCliError as e:
         # An empty map is a real, distinguishable state -- not a rejection.
-        if e.responses and all(body == '' for body in e.responses):
+        # On the master socket the `@1` form answers '' and the bare fallback
+        # is then rejected by the master, so ANY empty answer means empty
+        # (a timeout carries no responses at all and still raises).
+        if '' in e.responses:
             return set()
         raise
     keys = set()
