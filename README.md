@@ -253,7 +253,14 @@ for block and unblock, but not `/0` and not one with host bits set, such as
 `10.0.0.1/8`). Anything else is refused before anything is sent: the IP is placed
 into a CLI command line, where whitespace, `;` and newlines are syntax. IPs are
 written and sent in canonical form (`2001:0db8::1` becomes `2001:db8::1`, so both
-spellings are one entry). The map file is replaced atomically, keeping its mode and owner.
+spellings are one entry). unblock still deletes every spelling the map file
+used, because HAProxy's `del map` matches the key text byte for byte. The map
+file is replaced atomically (a temp file in the same directory, then a rename)
+and keeps its mode and owner. Mount it as part of a **directory**, as this
+README's `docker run` examples and WHP do with `-v haproxy:/etc/haproxy`. A
+single-file bind mount (`-v ./blocked_ips.map:/etc/haproxy/blocked_ips.map`)
+cannot be renamed over: the rename fails with EBUSY, and that already applied
+to the API's own map writes (`write_config_atomically()`).
 
 Which socket each tool talks to:
 

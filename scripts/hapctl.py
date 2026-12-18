@@ -49,6 +49,7 @@ Environment (all optional):
 import errno
 import fcntl
 import ipaddress
+import math
 import os
 import re
 import stat
@@ -232,7 +233,7 @@ def _lock_wait():
         value = float(os.environ.get('HAPCTL_LOCK_WAIT', '30'))
     except ValueError:
         return 30.0
-    return value if value >= 0 else 30.0
+    return value if math.isfinite(value) and value >= 0 else 30.0
 
 
 class _map_change_lock:
@@ -242,9 +243,13 @@ class _map_change_lock:
     can parse the file before our write while our runtime `add map` still
     lands in the outgoing worker: the new worker then serves without the entry
     until the next reload. With it, any reload either finished before our
-    write or starts after it (and reads the new file), so the runtime call
-    itself needs no lock -- and must not hold one: a hung worker would
-    otherwise block every reload for up to HAPROXY_CLI_TIMEOUT. Bounded: if a
+    write or starts after it (and reads the new file). The runtime call is
+    made AFTER releasing the lock (holding it would let a hung worker block
+    every reload for up to HAPROXY_CLI_TIMEOUT). That leaves a small window:
+    a reload that starts between our release and our runtime command can
+    still route `@1` to the outgoing worker, so the runtime change can be
+    lost and the runtime map disagrees with the file until the NEXT reload
+    (which reads the file and fixes it). The file is always right. Bounded: if a
     reload holds the lock longer than HAPCTL_LOCK_WAIT, warn and go on (the
     file is still written, so any later reload enforces it) -- the old script
     never waited at all. Never writes to the lock file (it holds
@@ -455,19 +460,51 @@ def cmd_blocked_ips(ctx, args):
             with _map_change_lock():
                 lines = _read_lines(map_file)
                 kept = [l for l in lines if not _map_line_matches(l, ip)]
+                # The exact text of every matching line: HAProxy's `del map`
+                # matches the key TEXT byte for byte (verified on 3.2.28: an
+                # entry loaded as `2001:0db8::2` is 'Key not found.' for
+                # `2001:db8::2`), and the runtime map holds what the file said.
+                raw_keys = []
+                for l in lines:
+                    if _map_line_matches(l, ip) and l.split()[0] not in raw_keys:
+                        raw_keys.append(l.split()[0])
                 if kept != lines:
                     _write_file(map_file, ''.join(kept))
-            try:
-                raw_write(ctx.cli('del map %s %s' % (map_file, ip), expect_empty=True))
-            except hcc.HaproxyCliError as e:
-                # "Key not found." = the runtime map already lacks it: the
-                # requested end state. Printed as the old script did (on a
-                # stats socket it is the bare form's answer, not the first).
-                found = [b for b in e.responses if b.startswith('Key not found')]
-                if found:
-                    out(found[0] + '\n')
-                else:
-                    return _runtime_failed('Removing %s' % ip, e, map_file)
+            keys = [ip] + [k for k in raw_keys if k != ip]
+            if keys == [ip]:
+                # Plain canonical case: the old script's behaviour.
+                try:
+                    raw_write(ctx.cli('del map %s %s' % (map_file, ip), expect_empty=True))
+                except hcc.HaproxyCliError as e:
+                    # "Key not found." = the runtime map already lacks it: the
+                    # requested end state. Printed as the old script did (on a
+                    # stats socket it is the bare form's answer, not the first).
+                    found = [b for b in e.responses if b.startswith('Key not found')]
+                    if found:
+                        out(found[0] + '\n')
+                    else:
+                        return _runtime_failed('Removing %s' % ip, e, map_file)
+                out('Unblocked IP: %s' % ip)
+                return 0
+            # The file held other spellings: delete every one. Success if any
+            # delete took; 'Key not found' under EVERY spelling means the
+            # entry the file promised is not there by any of these names.
+            removed, not_found = [], []
+            for key in keys:
+                try:
+                    ctx.cli('del map %s %s' % (map_file, key), expect_empty=True)
+                    removed.append(key)
+                except hcc.HaproxyCliError as e:
+                    if any(b.startswith('Key not found') for b in e.responses):
+                        not_found.append(key)
+                    else:
+                        return _runtime_failed('Removing %s' % key, e, map_file)
+            if not removed:
+                err('ERROR: the runtime map has no entry under any spelling the map file '
+                    'used (%s); it may be stored under another one.' % ', '.join(keys))
+                err('       %s is updated; HAProxy applies it on the next reload.' % map_file)
+                return 1
+            raw_write('\n')
             out('Unblocked IP: %s' % ip)
             return 0
 

@@ -940,6 +940,7 @@ class TestToolReviewFixes(Fixture):
 
     def test_unblock_matches_a_non_canonical_file_entry(self):
         self.start()
+        self.fake.map = [('2001:0db8::1', '1')]   # what HAProxy loaded from the file
         with open(self.map, 'w') as fh:
             fh.write('# x\n2001:0db8::1 1\n192.0.2.7 1\n')
         rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::1')
@@ -992,6 +993,68 @@ class TestToolReviewFixes(Fixture):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('192.0.2.5', p.stdout)
+
+
+class TestUnblockByteExactKeys(Fixture):
+    """HAProxy 3.2.28 `del map` matches the key TEXT byte for byte (verified on
+    a real ip map: file-loaded `2001:0db8::2` -> `del map ... 2001:db8::2` =
+    'Key not found.'). FakeCli's del map compares text exactly, too."""
+
+    def test_non_canonical_entry_is_removed_from_the_runtime_map(self):
+        self.start()
+        self.fake.map = [('2001:0db8::2', '1'), ('192.0.2.7', '1')]
+        with open(self.map, 'w') as fh:
+            fh.write('# x\n2001:0db8::2 1\n192.0.2.7 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::2')
+        self.assertEqual((rc, out), (0, '\nUnblocked IP: 2001:db8::2\n'), err)
+        self.assertEqual(self.fake.map, [('192.0.2.7', '1')], 'still blocked at runtime')
+        self.assertEqual(self.map_file(), '# x\n192.0.2.7 1\n')
+
+    def test_non_canonical_cidr_line(self):
+        self.start()
+        self.fake.map = [('10.0.0.1/8', '1')]
+        with open(self.map, 'w') as fh:
+            fh.write('10.0.0.1/8 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '10.0.0.0/8')
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.fake.map, [])
+
+    def test_both_spellings_at_runtime_are_both_removed(self):
+        self.start()
+        self.fake.map = [('2001:0db8::2', '1'), ('2001:db8::2', '1')]
+        with open(self.map, 'w') as fh:
+            fh.write('2001:0db8::2 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::2')
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.fake.map, [])
+
+    def test_expected_entry_missing_under_every_spelling_fails(self):
+        self.start()
+        with open(self.map, 'w') as fh:
+            fh.write('2001:0db8::2 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::2')
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn('Unblocked', out)
+        self.assertIn('2001:0db8::2', err)
+        self.assertEqual(self.map_file(), '')
+
+    def test_plain_canonical_not_found_keeps_old_behaviour(self):
+        self.start()
+        with open(self.map, 'w') as fh:
+            fh.write('2001:db8::2 1\n')
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::2')
+        self.assertEqual((rc, out), (0, 'Key not found.\n\nUnblocked IP: 2001:db8::2\n'), err)
+
+    def test_lock_wait_rejects_non_finite_values(self):
+        sys.path.insert(0, SCRIPTS)
+        import importlib
+        hapctl = importlib.import_module('hapctl')
+        for bad in ('inf', 'nan', '-1', 'x'):
+            os.environ['HAPCTL_LOCK_WAIT'] = bad
+            try:
+                self.assertEqual(hapctl._lock_wait(), 30.0, bad)
+            finally:
+                del os.environ['HAPCTL_LOCK_WAIT']
 
 
 class TestNoBareSocat(unittest.TestCase):
@@ -1197,6 +1260,16 @@ class TestRealMasterTool(TestShimEquivalence):
 
     def test_clear_ip_without_socket_matches_old(self):
         pass  # covered offline
+
+    def test_unblock_removes_a_non_canonical_runtime_entry(self):
+        with open(self.map, 'a') as fh:
+            fh.write('2001:0db8::2 1\n')
+        hcc.haproxy_cli('add map %s 2001:0db8::2 1' % self.map, socket_path=self.sock,
+                        worker=True, expect_empty=True)
+        rc, out, err = self.run_script('manage-blocked-ips.sh', 'unblock', '2001:db8::2')
+        self.assertEqual(rc, 0, out + err)
+        body = hcc.cli_send('@1 show map %s' % self.map, self.sock, 5)
+        self.assertNotIn('0db8', body, 'still blocked at runtime')
 
 
 if __name__ == '__main__':
