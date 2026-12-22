@@ -3722,6 +3722,42 @@ def is_local_networks():
     return list(IS_LOCAL_LOOPBACK_NETS if local_loopback_only() else IS_LOCAL_LEGACY_NETS)
 
 
+def xmlrpc_limit_settings(path='/etc/haproxy/xmlrpc_limit.conf',
+                          exempt_path='/etc/haproxy/xmlrpc_exempt.list'):
+    """Opt-in operator settings. Absent files = 60 POSTs / 60s, no exemption.
+
+    path holds "<max POSTs> <window seconds>".
+    """
+    limit, window = 60, 60
+    try:
+        with open(path) as f:
+            a, b = f.read().split()
+        a, b = int(a), int(b)
+        if a < 1 or not 1 <= b <= 1800:
+            raise ValueError('out of range')
+        limit, window = a, b
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        logger.error(f"Ignoring {path}: {e}")
+    # One unparsable line makes HAProxy reject the whole config (and with it
+    # every later regeneration), so the exemption is only rendered when every
+    # entry is an IP or CIDR. Comments must be on their own line.
+    exempt = False
+    try:
+        with open(exempt_path) as f:
+            entries = [l.strip() for l in f]
+        entries = [l for l in entries if l and not l.startswith('#')]
+        for entry in entries:
+            ipaddress.ip_network(entry, strict=False)
+        exempt = bool(entries)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        logger.error(f"Ignoring {exempt_path}: {e}")
+    return limit, window, exempt
+
+
 def generate_config():
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -3819,6 +3855,8 @@ def generate_config():
         # not rendered = HAProxy's automatic choice, byte-identical config.
         nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
 
+        xmlrpc_limit, xmlrpc_window, xmlrpc_exempt = xmlrpc_limit_settings()
+
         # Add Haproxy Default Headers
         default_headers = template_env.get_template('hap_header.tpl').render(
             cluster_secret = get_or_create_cluster_secret(),
@@ -3843,6 +3881,8 @@ def generate_config():
             default_splash = default_splash,
             bridge_gateways = bridge_gateways(),
             is_local_networks = is_local_networks(),
+            xmlrpc_limit = xmlrpc_limit,
+            xmlrpc_exempt = xmlrpc_exempt,
         )
         config_parts.append(listener_block)
 
@@ -3952,7 +3992,8 @@ def generate_config():
 
         # Add Security Tables
         try:
-            security_tables = template_env.get_template('hap_security_tables.tpl').render()
+            security_tables = template_env.get_template('hap_security_tables.tpl').render(
+                xmlrpc_window = xmlrpc_window)
             config_parts.append(security_tables)
         except Exception as e:
             logger.warning(f"Security tables template not found: {e}")

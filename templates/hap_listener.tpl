@@ -380,9 +380,18 @@ frontend web
     # Honors the same whitelist (is_local / trusted_ips.list / trusted_ips.map; NOT the bridge gateway)
     # so health checks and trusted infrastructure are unaffected, and legit
     # clients under the threshold are never blocked outright.
+    #
+    # The numbers above are the DEFAULTS. An operator can change them per host
+    # with /etc/haproxy/xmlrpc_limit.conf ("<max POSTs> <window seconds>") and
+    # exempt sources with /etc/haproxy/xmlrpc_exempt.list -- see README.md.
     acl xmlrpc_path path_end /xmlrpc.php
     http-request track-sc2 var(txn.real_ip) table xmlrpc_bruteforce if METH_POST xmlrpc_path
-    http-request tarpit deny_status 429 if METH_POST xmlrpc_path { sc_http_req_rate(2) gt 60 } !is_local !is_trusted_ip !is_whitelisted
+{% if xmlrpc_exempt %}
+    # Sources exempt from this ONE limit (e.g. Jetpack's published ranges).
+    # Matched on the resolved client IP, so it works behind Cloudflare.
+    acl is_xmlrpc_exempt var(txn.real_ip) -m ip -f /etc/haproxy/xmlrpc_exempt.list
+{% endif %}
+    http-request tarpit deny_status 429 if METH_POST xmlrpc_path { sc_http_req_rate(2) gt {{ xmlrpc_limit|default(60) }} } !is_local !is_trusted_ip !is_whitelisted{% if xmlrpc_exempt %} !is_xmlrpc_exempt{% endif %}
 
     # WordPress REST batch endpoint lockdown ("wp2shell": CVE-2026-63030 +
     # CVE-2026-60137). Chaining a core SQL injection with REST batch-route

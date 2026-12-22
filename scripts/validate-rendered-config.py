@@ -440,6 +440,21 @@ def main():
             config_path = render(scenario_name, env_overrides, workdir)
             assert_scenario_branches(scenario_name, config_path, env_overrides)
             validate(scenario_name, config_path)
+
+        # Operator files for the xmlrpc limit. Last, because they sit at real
+        # paths and would change every later scenario.
+        limit_conf = os.path.join(ETC_HAPROXY, 'xmlrpc_limit.conf')
+        exempt_list = os.path.join(ETC_HAPROXY, 'xmlrpc_exempt.list')
+        if not os.path.exists(limit_conf) and not os.path.exists(exempt_list):
+            created.ensure(limit_conf, '20 600\n')
+            created.ensure(exempt_list, '# validation stub\n192.0.2.0/24\n')
+            config_path = render('xmlrpc-opt-in', {}, workdir)
+            with open(config_path) as fh:
+                text = fh.read()
+            for needle in ('gt 20 }', '!is_xmlrpc_exempt', 'http_req_rate(600s)'):
+                if needle not in text:
+                    fail(f'[xmlrpc-opt-in] {needle!r} not rendered')
+            validate('xmlrpc-opt-in', config_path)
     finally:
         created.cleanup()
         shutil.rmtree(workdir, ignore_errors=True)

@@ -131,5 +131,50 @@ class XmlrpcRateLimit(unittest.TestCase):
         self.assertLess(wp_login_idx, xmlrpc_idx)
 
 
+def settings(limit_text=None, exempt_text=None):
+    d = tempfile.mkdtemp(prefix='xmlrpc-settings-')
+    paths = []
+    for name, text in (('limit.conf', limit_text), ('exempt.list', exempt_text)):
+        path = os.path.join(d, name)
+        if text is not None:
+            with open(path, 'w') as f:
+                f.write(text)
+        paths.append(path)
+    return haproxy_manager.xmlrpc_limit_settings(*paths)
+
+
+class XmlrpcOperatorSettings(unittest.TestCase):
+
+    def test_no_files_keeps_defaults(self):
+        self.assertEqual(settings(), (60, 60, False))
+        self.assertIn('sc_http_req_rate(2) gt 60 }', render_listener())
+        self.assertNotIn('is_xmlrpc_exempt', render_listener())
+        self.assertIn('http_req_rate(60s)', render_security_tables())
+
+    def test_files_change_limit_window_and_exemption(self):
+        self.assertEqual(settings('20 600\n', '# c\n192.0.2.0/24\n2001:db8::1\n'),
+                         (20, 600, True))
+
+    def test_bad_limit_file_keeps_defaults(self):
+        for bad in ('', '20', 'a b', '0 60', '20 0', '20 1801', '1 2 3'):
+            self.assertEqual(settings(bad)[:2], (60, 60), bad)
+
+    def test_bad_or_empty_exempt_list_is_not_rendered(self):
+        for bad in ('', '# only a comment\n', '192.0.2.1 # inline\n',
+                    '192.0.2.1\nexample.com\n'):
+            self.assertFalse(settings(exempt_text=bad)[2], bad)
+
+    def test_rendered_opt_in_rule(self):
+        cfg = haproxy_manager.template_env.get_template('hap_listener.tpl').render(
+            crt_path='/etc/haproxy/certs', xmlrpc_limit=20, xmlrpc_exempt=True)
+        self.assertIn('acl is_xmlrpc_exempt var(txn.real_ip) -m ip -f '
+                      '/etc/haproxy/xmlrpc_exempt.list', cfg)
+        self.assertIn('sc_http_req_rate(2) gt 20 } !is_local !is_trusted_ip '
+                      '!is_whitelisted !is_xmlrpc_exempt', cfg)
+        tables = haproxy_manager.template_env.get_template(
+            'hap_security_tables.tpl').render(xmlrpc_window=600)
+        self.assertIn('http_req_rate(600s)', tables)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
