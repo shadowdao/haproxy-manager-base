@@ -499,6 +499,25 @@ Not flag-gated (applies to every deployment):
 Before updating a standalone edge, pin the tag you test (`:<VERSION>`), not
 `:latest`, and read this table.
 
+## xmlrpc.php rate limit (optional tuning)
+
+By default a client IP sending more than 60 `POST .../xmlrpc.php` requests in
+60 seconds is tarpitted and answered 429. Two optional files in the
+`/etc/haproxy` volume change that; without them the generated config enforces
+the default. Both are read when the config is regenerated
+(`GET /api/regenerate`).
+
+| File | Content | Effect |
+|------|---------|--------|
+| `xmlrpc_limit.conf` | `<max POSTs> <window seconds>`, e.g. `20 600`; window 1-1800 | replaces `60 60` |
+| `xmlrpc_exempt.list` | one IP or CIDR per line, `#` comments on their own lines | these client IPs are exempt from this limit only (all other limits still apply) |
+
+An invalid file is ignored as a whole and logged at ERROR in
+`haproxy-manager.log`. The exempt list is matched against the resolved client
+IP (so it works behind a trusted proxy). It is not refreshed automatically:
+if you list a third party's ranges (for example Jetpack's), update them
+yourself. Removing a file and regenerating restores the default.
+
 ## Default Splash (unrouted hosts)
 
 Since 2026.11.1 (404-everywhere + robots since 2026.11.2), any request whose Host is **not routed to a site** -- the

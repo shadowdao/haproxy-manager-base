@@ -17,7 +17,8 @@ backend wp_bruteforce
 
 # Dedicated stick-table for POST /xmlrpc.php flood tracking.
 # Tracked via track-sc2 from the `web` frontend (hap_listener.tpl); counts
-# only xmlrpc POSTs per real client IP over a 60s window. This is a SEPARATE
+# only xmlrpc POSTs per real client IP over a 60s window (by default; see
+# xmlrpc_limit.conf in README.md). This is a SEPARATE
 # table/counter from wp_bruteforce (sc1) rather than a shared one: both are
 # machine-to-machine WordPress endpoints an attacker could hit from the same
 # IP, and sharing a counter would let one endpoint's traffic inflate the
@@ -28,4 +29,4 @@ backend wp_bruteforce
 # request -- HAProxy's "one track-sc<N> per counter per request" limit is
 # never in play here since they're different counters anyway.
 backend xmlrpc_bruteforce
-    stick-table type ip size 100k expire 30m store http_req_rate(60s)
+    stick-table type ip size 100k expire 30m store http_req_rate({{ xmlrpc_window|default(60) }}s)
