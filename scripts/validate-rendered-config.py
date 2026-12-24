@@ -158,6 +158,9 @@ SCENARIOS = (
     ('nbthread-bad', {
         'HAPROXY_NBTHREAD': 'abc',
     }),
+    ('http3-off', {
+        'HAPROXY_HTTP3': 'off',
+    }),
 )
 
 
@@ -320,7 +323,8 @@ def render(scenario_name, env_overrides, workdir):
 
     saved_env = {}
     for key in ('HAPROXY_SUSPENSION_ENABLED', 'HAPROXY_CORAZA_SPOE_BACKEND',
-                'HAPROXY_DEFAULT_SPLASH', 'HAPROXY_NBTHREAD'):
+                'HAPROXY_DEFAULT_SPLASH', 'HAPROXY_NBTHREAD',
+                'HAPROXY_HTTP3'):
         saved_env[key] = os.environ.pop(key, None)
     os.environ.update(env_overrides)
 
