@@ -168,6 +168,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-default-splash.py \
  && python3 /haproxy/scripts/test-nbthread-knob.py \
  && python3 /haproxy/scripts/test-http3-toggle.py \
+ && python3 /haproxy/scripts/test-custom-templates.py \
  && python3 /haproxy/scripts/test-health-check-timing.py \
  && python3 /haproxy/scripts/test-access-log-receiver.py \
  && python3 /haproxy/scripts/test-haproxy-stderr-relay.py \

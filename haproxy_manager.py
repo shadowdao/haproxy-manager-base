@@ -128,6 +128,7 @@ def suspended_page():
 # Configuration
 DB_FILE = '/etc/haproxy/haproxy_config.db'
 TEMPLATE_DIR = Path('templates')
+CUSTOM_TEMPLATE_DIR = Path(os.environ.get('HAPROXY_CUSTOM_TEMPLATE_DIR') or '/haproxy/custom-templates')
 HAPROXY_CONFIG_PATH = '/etc/haproxy/haproxy.cfg'
 HAPROXY_BACKUP_PATH = '/etc/haproxy/haproxy.cfg.backup'
 BLOCKED_IPS_MAP_PATH = '/etc/haproxy/blocked_ips.map'
@@ -1342,8 +1343,21 @@ def master_reload(*, lock_wait, timeout=None, verify_seconds=None, attempts=2,
 
 
 # Initialize template engine
-template_loader = jinja2.FileSystemLoader(TEMPLATE_DIR)
+template_loader = jinja2.ChoiceLoader([
+    jinja2.FileSystemLoader(TEMPLATE_DIR),
+    jinja2.FileSystemLoader(CUSTOM_TEMPLATE_DIR),
+])
 template_env = jinja2.Environment(loader=template_loader)
+
+
+def warn_shadowed_custom_templates():
+    try:
+        shadowed = set(os.listdir(CUSTOM_TEMPLATE_DIR)) & set(os.listdir(TEMPLATE_DIR))
+    except OSError:
+        return
+    for name in sorted(shadowed):
+        logger.warning(f"Ignoring custom template {CUSTOM_TEMPLATE_DIR / name}: "
+                       "the image's built-in template of the same name wins")
 
 @app.route('/api/domains', methods=['GET'])
 @require_api_key
@@ -3869,6 +3883,8 @@ def generate_config():
         nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
 
         xmlrpc_limit, xmlrpc_window, xmlrpc_exempt = xmlrpc_limit_settings()
+
+        warn_shadowed_custom_templates()
 
         # Add Haproxy Default Headers
         default_headers = template_env.get_template('hap_header.tpl').render(

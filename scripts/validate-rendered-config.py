@@ -36,7 +36,8 @@ What it covers
 --------------
   * every template generate_config() touches, assembled in the real order
   * a domain with SSL + a backend, a wildcard domain, a cert-only domain with
-    no backend, and two template_override backends
+    no backend, and template_override backends
+    (built-in and from the custom template folder)
   * blocked-IP map entries (single IP and CIDR)
   * BOTH sides of the two conditional blocks in hap_listener.tpl -
     {%- if suspension_enabled %} and {%- if coraza_spoe_backend %} - because a
@@ -86,6 +87,16 @@ logging.FileHandler = (
     lambda filename, *a, **kw: _real_file_handler(
         os.path.join(_LOG_DIR, os.path.basename(filename)), *a, **kw)
 )
+_CUSTOM_DIR = tempfile.mkdtemp(prefix='haproxy-validate-custom-')
+with open(os.path.join(_CUSTOM_DIR, 'hap_backend_custom_gate.tpl'), 'w') as _fh:
+    _fh.write(''.join(
+        'backend {{ name }}-' + _suffix + '\n'
+        '{% for server in servers %}\n'
+        '    server {{ server.server_name }} '
+        '{{ server.server_address }}:{{ server.server_port }}\n'
+        '{% endfor %}\n'
+        for _suffix in ('backend', 'sse-backend')))
+os.environ['HAPROXY_CUSTOM_TEMPLATE_DIR'] = _CUSTOM_DIR
 try:
     import haproxy_manager as hm  # noqa: E402
 finally:
@@ -285,6 +296,8 @@ def seed_database(db_path):
         add_site('*.wildcard.example.test', 'wildcard-site', wildcard=1)
         add_site('ws.example.test', 'ws-site', override='hap_backend_websocket')
         add_site('sse.example.test', 'sse-site', override='hap_backend_longlived')
+        add_site('custom.example.test', 'custom-site',
+                 override='hap_backend_custom_gate')
 
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.
@@ -364,6 +377,7 @@ def assert_scenario_branches(scenario_name, config_path, env_overrides):
         'check-timing': ('\n    default-server          inter 30s fastinter 10s '
                          'downinter 30s rise 2 fall 3\n', True),
         'spread-checks': ('\n    spread-checks 50\n', True),
+        'custom-template': ('\nbackend custom-site-backend\n', True),
     }
     for label, (needle, should_be_present) in expected.items():
         present = needle in text
