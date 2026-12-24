@@ -71,7 +71,7 @@ LABEL org.opencontainers.image.title="haproxy-manager-base" \
 # fingerprint AEF2 3487 66F3 71C6 89A7 3600 95A4 2FE8 3535 25F9) and used with
 # signed-by, never fetched at build time. The fingerprint is asserted below.
 ARG HAPROXY_UPSTREAM=3.2
-ARG HAPROXY_EXACT=3.2.26-1~bpo13+1
+ARG HAPROXY_EXACT=3.2.31-1~bpo13+1
 # OPTIONAL internal package cache, e.g. --build-arg PKG_CACHE=https://192.168.1.40
 # (CT130 pkg-cache, https only; CI sets it only after probing the cache with the
 # pinned CA). Unset = the upstream Debian repositories, exactly as before. The
