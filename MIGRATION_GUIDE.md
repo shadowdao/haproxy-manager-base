@@ -160,11 +160,11 @@ curl -X POST http://localhost:8000/api/blocked-ips/sync \
 
 ### Runtime Updates Not Working
 ```bash
-# Check HAProxy stats socket
-ls -la /var/run/haproxy.sock /tmp/haproxy-cli
+# Check the HAProxy master CLI socket
+ls -la /tmp/haproxy-cli
 
 # Test socket connection
-echo "show info" | socat stdio /var/run/haproxy.sock
+echo "@1 show info" | socat stdio /tmp/haproxy-cli
 ```
 
 ### Config Validation Failures

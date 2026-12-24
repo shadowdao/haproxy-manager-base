@@ -3075,7 +3075,12 @@ _STICK_TABLE_HEADER_RE = re.compile(
 
 
 def _haproxy_socket_path():
-    return HAPROXY_SOCKET_PATH if os.path.exists(HAPROXY_SOCKET_PATH) else '/tmp/haproxy-cli'
+    try:
+        if stat.S_ISSOCK(os.stat(HAPROXY_SOCKET_PATH).st_mode):
+            return HAPROXY_SOCKET_PATH
+    except OSError:
+        pass
+    return HAPROXY_MASTER_SOCKET
 
 
 # Transport for haproxy_cli(): talks to the socket directly and reads the
