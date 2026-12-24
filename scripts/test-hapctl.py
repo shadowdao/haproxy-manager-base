@@ -243,6 +243,27 @@ def OLD_cli_send(command, socket_path, timeout):
     return proc.stdout
 
 
+class TestRegularFileAtStatsSocketPath(Fixture):
+
+    def setUp(self):
+        super().setUp()
+        self.stray = os.path.join(self.tmp, 'haproxy.sock')
+        with open(self.stray, 'w') as fh:
+            fh.write('show servers state\nreload\n')
+        for name, value in (('HAPROXY_SOCKET_PATH', self.stray),
+                            ('HAPROXY_MASTER_SOCKET', self.sock)):
+            self.addCleanup(setattr, hm, name, getattr(hm, name))
+            setattr(hm, name, value)
+
+    def test_runtime_commands_go_to_the_master_socket(self):
+        self.start()
+        hm.haproxy_cli('add map %s 192.0.2.10 1' % self.map, worker=True,
+                       expect_empty=True)
+        self.assertEqual(self.fake.map, [('192.0.2.10', '1')])
+        with open(self.stray) as fh:
+            self.assertEqual(fh.read(), 'show servers state\nreload\n')
+
+
 class TestOldCliSendWasBlind(Fixture):
     """Drive hm.haproxy_cli() -- the function every runtime-map call site uses
     -- with the old and the new transport against the same slow fake."""

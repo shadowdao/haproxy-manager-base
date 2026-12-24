@@ -266,7 +266,7 @@ Which socket each tool talks to:
 
 | Who | Setting | Default |
 |-----|---------|---------|
-| API (`haproxy_cli()`) | none: `/var/run/haproxy.sock` if it exists, else the master socket | `/tmp/haproxy-cli` |
+| API (`haproxy_cli()`) | none: `/var/run/haproxy.sock` if it is a socket, else the master socket | `/tmp/haproxy-cli` |
 | `master_reload()`, the cert scripts' reload helper, `hapctl.py` and its shims | `HAPROXY_MASTER_SOCKET` (a test seam; it must match HAProxy's `-S`), or `hapctl.py --socket` | `/tmp/haproxy-cli` |
 | `show-edge-ip-rates.sh` | `HAPROXY_SOCKET`, else `HAPROXY_MASTER_SOCKET` | `/tmp/haproxy-cli` |
 
