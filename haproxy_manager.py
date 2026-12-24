@@ -3935,6 +3935,9 @@ def generate_config():
 
         # Helper to generate backend config for a domain
         def generate_backend_for_domain(domain):
+            template_file = 'hap_backend.tpl'
+            if domain['template_override'] is not None:
+                template_file = domain['template_override'] + ".tpl"
             try:
                 cursor.execute('''
                     SELECT * FROM backend_servers WHERE backend_id = ?
@@ -3942,26 +3945,29 @@ def generate_config():
                 servers = [dict(server) for server in cursor.fetchall()]
 
                 if not servers:
-                    logger.warning(f"No servers found for backend {domain['backend_name']}")
-                    return
+                    logger.warning(f"Domain {domain['domain']} is NOT routed: no servers for backend "
+                                   f"{domain['backend_name']} (template {template_file})")
+                    return False
 
                 if domain['template_override'] is not None:
                     logger.info(f"Template Override is set to: {domain['template_override']}")
-                    template_file = domain['template_override'] + ".tpl"
                     backend_block = template_env.get_template(template_file).render(
                         name=domain['backend_name'],
                         servers=servers
                     )
                 else:
-                    backend_block = template_env.get_template('hap_backend.tpl').render(
+                    backend_block = template_env.get_template(template_file).render(
                         name=domain['backend_name'],
                         ssl_enabled=domain['ssl_enabled'],
                         servers=servers
                     )
                 config_backends.append(backend_block)
                 logger.info(f"Added backend block for: {domain['backend_name']}")
+                return True
             except Exception as e:
-                logger.error(f"Error generating backend block for {domain['backend_name']}: {e}")
+                logger.warning(f"Domain {domain['domain']} is NOT routed: template {template_file} "
+                               f"failed for backend {domain['backend_name']}: {type(e).__name__}: {e}")
+                return False
 
         # First pass: exact domain ACLs (higher priority - evaluated first)
         for domain in exact_domains:
@@ -3971,6 +3977,9 @@ def generate_config():
                 # Log at INFO — not WARNING — so it doesn't trip log monitors as an
                 # error; it recurs on every generate_config by design.
                 logger.info(f"Skipping domain {domain['domain']} - no proxy backend (cert/management-only)")
+                continue
+
+            if not generate_backend_for_domain(domain):
                 continue
 
             try:
@@ -3985,13 +3994,14 @@ def generate_config():
                 logger.error(f"Error generating domain ACL for {domain['domain']}: {e}")
                 continue
 
-            generate_backend_for_domain(domain)
-
         # Second pass: wildcard domain ACLs (lower priority - evaluated after exact matches)
         for domain in wildcard_domains:
             if not domain['backend_name']:
                 # See note above — INFO, not WARNING; expected for cert/management-only domains.
                 logger.info(f"Skipping wildcard domain {domain['domain']} - no proxy backend (cert/management-only)")
+                continue
+
+            if not generate_backend_for_domain(domain):
                 continue
 
             try:
@@ -4011,8 +4021,6 @@ def generate_config():
             except Exception as e:
                 logger.error(f"Error generating wildcard ACL for {domain['domain']}: {e}")
                 continue
-
-            generate_backend_for_domain(domain)
 
         # Add ACLS
         config_parts.append('\n' .join(config_acls))

@@ -299,6 +299,13 @@ def seed_database(db_path):
         add_site('custom.example.test', 'custom-site',
                  override='hap_backend_custom_gate')
 
+        # Backends that cannot be built: each must be left unrouted, or
+        # haproxy rejects the whole file for the dangling use_backend.
+        add_site('gone.example.test', 'gone-site', override='hap_backend_gone')
+        add_site('*.gone-wild.example.test', 'gone-wild',
+                 wildcard=1, override='hap_backend_gone')
+        add_site('empty.example.test', 'empty-site', servers=())
+
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.
         cur.execute(

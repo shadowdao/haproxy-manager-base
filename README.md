@@ -40,10 +40,12 @@ docker cp haproxy-manager:/haproxy/templates/hap_backend_basic.tpl \
 * If a custom template has the same file name as a built-in one, the built-in
   one is used and a warning is logged.
 * The folder is optional; it may be absent or empty.
-* The folder must stay mounted while any domain uses a template from it. While
-  an override template is missing, every config change is rejected and rolled
-  back. HAProxy keeps running the last good config; if the volume holds none, it
-  does not start and every site is down.
+* The folder must stay mounted while any domain uses a template from it. A
+  domain whose backend cannot be built (template missing or failing to render,
+  or no servers) gets no routing rules, and a warning names the domain and
+  template. Its requests are handled as for an unconfigured host, unless a
+  wildcard domain covers the name, in which case that wildcard's backend serves
+  them. Other sites are not affected. There is no fallback to another template.
 * Keep real files in the folder. A symlink pointing outside it does not resolve
   inside the container.
 * Templates are read when the config is generated. After editing one, call
