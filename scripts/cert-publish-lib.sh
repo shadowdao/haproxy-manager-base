@@ -599,6 +599,10 @@ _haproxy_reload_new_worker() {
 _haproxy_reload_verdict() {
     _hmr_drop_lock_fd
     local body="$1" rc="$2" last
+    # Answered WITH Success=0, but nothing was loaded or refused: retry.
+    if printf '%s\n' "$body" | grep -qE '^Another reload is still in progress\.[[:space:]]*$'; then
+        echo rejected; return
+    fi
     last="$(printf '%s\n' "$body" | sed -n 's/^[[:space:]]*Success=\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1)"
     if [ -n "$last" ]; then
         # The Success= header (first line of a real answer) is authoritative
