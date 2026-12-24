@@ -6,10 +6,57 @@ A Flask-based API service for managing HAProxy configurations with dynamic SSL c
 To run the container:
 ```bash
 # Without API key authentication (default)
-docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/etc/letsencrypt -v haproxy:/etc/haproxy --name haproxy-manager your-registry.example.com/cloud-hosting-platform/haproxy-manager-base:latest
+docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/etc/letsencrypt -v haproxy:/etc/haproxy -v /srv/haproxy-manager/custom-templates:/haproxy/custom-templates:ro --name haproxy-manager your-registry.example.com/cloud-hosting-platform/haproxy-manager-base:latest
 
 # With API key authentication (recommended for production)
-docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/etc/letsencrypt -v haproxy:/etc/haproxy -e HAPROXY_API_KEY=your-secure-api-key-here --name haproxy-manager your-registry.example.com/cloud-hosting-platform/haproxy-manager-base:latest
+docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/etc/letsencrypt -v haproxy:/etc/haproxy -v /srv/haproxy-manager/custom-templates:/haproxy/custom-templates:ro -e HAPROXY_API_KEY=your-secure-api-key-here --name haproxy-manager your-registry.example.com/cloud-hosting-platform/haproxy-manager-base:latest
+```
+
+## Custom Templates
+
+A domain's `template_override` names a backend template, without the `.tpl`
+suffix. Put your own templates in a folder on the host and mount it at
+`/haproxy/custom-templates`, as the `docker run` examples here do:
+
+```bash
+-v /srv/haproxy-manager/custom-templates:/haproxy/custom-templates:ro
+```
+
+`/srv/haproxy-manager/custom-templates/hap_backend_mine.tpl` on the host is then
+used by `"template_override": "hap_backend_mine"`. Start from a copy of a
+built-in one:
+
+```bash
+mkdir -p /srv/haproxy-manager/custom-templates
+docker cp haproxy-manager:/haproxy/templates/hap_backend_basic.tpl \
+    /srv/haproxy-manager/custom-templates/hap_backend_mine.tpl
+```
+
+* A template must define both `backend {{ name }}-backend` and
+  `backend {{ name }}-sse-backend`; the routing rules refer to both.
+* Do not add files to `/haproxy/templates` inside the container: they are lost
+  when the container is recreated. Do not mount a folder over it either, which
+  hides the built-in templates.
+* If a custom template has the same file name as a built-in one, the built-in
+  one is used and a warning is logged.
+* The folder is optional; it may be absent or empty.
+* The folder must stay mounted while any domain uses a template from it. While
+  an override template is missing, every config change is rejected and rolled
+  back. HAProxy keeps running the last good config; if the volume holds none, it
+  does not start and every site is down.
+* Keep real files in the folder. A symlink pointing outside it does not resolve
+  inside the container.
+* Templates are read when the config is generated. After editing one, call
+  `GET /api/regenerate`.
+* `HAPROXY_CUSTOM_TEMPLATE_DIR` changes the path inside the container.
+
+**Moving a hand-added template.** If a container has a file or symlink you added
+under `/haproxy/templates`, copy its contents into the host folder and recreate
+the container with the mount:
+
+```bash
+docker exec haproxy-manager cat /haproxy/templates/hap_backend_mine.tpl \
+    > /srv/haproxy-manager/custom-templates/hap_backend_mine.tpl
 ```
 
 ## Features
@@ -450,6 +497,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `HAPROXY_API_KEY` | API key for authentication (optional) | None (no auth) |
+| `HAPROXY_CUSTOM_TEMPLATE_DIR` | Folder inside the container searched for `template_override` templates after the built-in ones. See "Custom Templates" | `/haproxy/custom-templates` |
 | `HAPROXY_DEFAULT_PAGE_TITLE` | Title for the default page | Site Not Configured |
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
@@ -667,6 +715,7 @@ docker run -d \
   -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 \
   -v lets-encrypt:/etc/letsencrypt \
   -v haproxy:/etc/haproxy \
+  -v /srv/haproxy-manager/custom-templates:/haproxy/custom-templates:ro \
   -e HAPROXY_API_KEY=your-secure-api-key-here \
   -e HAPROXY_DEFAULT_PAGE_TITLE="Website Coming Soon" \
   -e HAPROXY_DEFAULT_MAIN_MESSAGE="This website is currently under construction and will be available soon." \
@@ -684,6 +733,7 @@ docker run -d \
   -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 \
   -v lets-encrypt:/etc/letsencrypt \
   -v haproxy:/etc/haproxy \
+  -v /srv/haproxy-manager/custom-templates:/haproxy/custom-templates:ro \
   -e HAPROXY_API_KEY=your-secure-api-key-here \
   --name haproxy-manager \
   your-registry.example.com/cloud-hosting-platform/haproxy-manager-base:latest
