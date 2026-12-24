@@ -454,6 +454,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
+| `HAPROXY_HTTP3` | `off` (or `0`/`false`/`no`) removes the HTTP/3 (QUIC, UDP/443) listener and sends `alt-svc: clear`, so browsers drop the cached h3 advertisement. Applied when the container is (re)created | on |
 | `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
 | `HAPROXY_RELOAD_TIMEOUT` | Seconds to wait for HAProxy's answer to `reload` (it answers once the new worker has loaded or failed) | 60 |
 | `HAPROXY_RELOAD_VERIFY_SECONDS` | Seconds to poll the master's `show proc` for the new worker after a success answer | 10 |

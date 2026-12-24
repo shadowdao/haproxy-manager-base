@@ -3856,6 +3856,9 @@ def generate_config():
         splash_raw = os.environ.get('HAPROXY_DEFAULT_SPLASH', '').strip().lower()
         default_splash = splash_raw not in ('0', 'false', 'no', 'off')
 
+        http3_raw = os.environ.get('HAPROXY_HTTP3', '').strip().lower()
+        http3_disabled = http3_raw in ('0', 'false', 'no', 'off')
+
         # Optional per-host thread count (global `nbthread`). Unset/invalid =
         # not rendered = HAProxy's automatic choice, byte-identical config.
         nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
@@ -3884,6 +3887,7 @@ def generate_config():
             coraza_spoe_backend = coraza_spoe_backend,
             suspension_enabled = suspension_enabled,
             default_splash = default_splash,
+            http3_disabled = http3_disabled,
             bridge_gateways = bridge_gateways(),
             is_local_networks = is_local_networks(),
             xmlrpc_limit = xmlrpc_limit,

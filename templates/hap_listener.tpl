@@ -11,13 +11,19 @@ frontend web
     # only ALPN QUIC negotiates; h2/http1 stay on the TCP bind above. Sharing
     # the frontend means all the real-IP, rate-limit, IP-block and Coraza
     # rules below apply identically to H3 traffic.
+{%- if not http3_disabled %}
     bind quic4@0.0.0.0:443 ssl crt {{ crt_path }} alpn h3
+{%- endif %}
 
     # Advertise H3 so browsers upgrade their existing TCP (h2) connection to
     # QUIC on the next request. `ma` is how long (seconds) the client may
     # cache the advertisement. http-after-response applies it to every
     # response, including haproxy-generated ones (blocks, default page).
+{%- if http3_disabled %}
+    http-after-response set-header alt-svc "clear"
+{%- else %}
     http-after-response set-header alt-svc "h3=\":443\"; ma=86400"
+{%- endif %}
 
     # Capture Host header so it appears in httplog output (in %hr field).
     # ORDER IS LOAD-BEARING: this is capture slot 0, referenced by the
