@@ -69,6 +69,9 @@ CLI_ERROR_MARKERS = (
     'Key not found',
     'Permission denied',
     "Can't find the specified process",
+    # `@1 <cmd>` while the worker is still loading (3.2: `show proc` already
+    # lists it): "Can't find the target PID matching the prefix '@1'".
+    "Can't find the target PID",
     'unknown process',
     'Missing ',
     # `set table web key K data.gpc(13) 1` on a table that does not store it,

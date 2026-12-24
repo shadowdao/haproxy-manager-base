@@ -1184,6 +1184,18 @@ class TestShimEquivalence(Fixture):
 # ===========================================================================
 # Real master
 # ===========================================================================
+class TestWorkerNotReady(unittest.TestCase):
+    """A real 3.2 master answers this to `@1` commands while its worker loads."""
+
+    def test_not_ready_answer_is_a_rejection_not_data(self):
+        def send(command, socket_path, timeout):
+            if command.startswith('@1 '):
+                return "Can't find the target PID matching the prefix '@1'\n"
+            return "Unknown command: 'show', but maybe one of the following ones is a better match:\n"
+        with self.assertRaises(hcc.HaproxyCliError):
+            hcc.haproxy_cli('show table web', socket_path='unused', worker=True, send=send)
+
+
 class TestRealMasterTool(TestShimEquivalence):
     """The golden sequence and clear-ip against a REAL `haproxy -W -S` master."""
 

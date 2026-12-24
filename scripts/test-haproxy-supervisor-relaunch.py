@@ -19,6 +19,7 @@ Needs a real `haproxy`, `pidof`, `bash`, `timeout` (no procps: children are read
 when haproxy is not installed, so it is meaningful in the image build (where
 validate-rendered-config.py also needs the binary) and on a dev box with haproxy.
 """
+import atexit
 import os
 import shutil
 import signal
@@ -38,6 +39,44 @@ PYTHON_STUB = """#!/bin/sh
 date +%s.%N >> "$STATE/python-ran"
 exit 1
 """
+
+
+# Under the image build's arm64 emulation (BuildKit's qemu-user) every process
+# has comm "exe" and a cmdline of `.buildkit_qemu_emulator -0 <argv0> <path> ...`,
+# so the real pidof cannot see haproxy. Only there, put this stand-in first on
+# PATH (for the supervisor and for this test); elsewhere the real pidof is used.
+EMULATED_PIDOF = """#!/bin/bash
+[ "$1" = -q ] && { quiet=1; shift; }
+found=()
+for d in /proc/[0-9]*; do
+    mapfile -d '' -t argv 2>/dev/null <"$d/cmdline" || continue
+    name="${argv[0]}"
+    [[ "${name##*/}" == *qemu* && "${argv[1]}" == -0 ]] && name="${argv[2]}"
+    [ "${name##*/}" = "$1" ] && found+=("${d#/proc/}")
+done
+[ "${#found[@]}" -gt 0 ] || exit 1
+[ -n "$quiet" ] || echo "${found[@]}"
+"""
+
+
+def _emulated():
+    p = subprocess.Popen(['sleep', '5'])
+    try:
+        with open('/proc/%d/cmdline' % p.pid, 'rb') as fh:
+            return b'qemu' in os.path.basename(fh.read().split(b'\0')[0])
+    finally:
+        p.kill()
+        p.wait()
+
+
+PIDOF_DIR = None
+if _emulated():
+    PIDOF_DIR = tempfile.mkdtemp(prefix='hap-pidof-')
+    atexit.register(shutil.rmtree, PIDOF_DIR, True)
+    with open(os.path.join(PIDOF_DIR, 'pidof'), 'w') as fh:
+        fh.write(EMULATED_PIDOF)
+    os.chmod(os.path.join(PIDOF_DIR, 'pidof'), 0o755)
+    os.environ['PATH'] = PIDOF_DIR + ':' + os.environ['PATH']
 
 
 def _free_port():
@@ -184,7 +223,9 @@ class RelaunchTests(unittest.TestCase):
         self.wait_for(lambda: 'haproxy up in place' in self.sup_output(), 3, 'supervisor "up in place" line')
         out = self.sup_output()
         print('measured relaunch time (master exit -> serving): %.2f s' % gap)
-        self.assertLess(gap, 3.0, out)
+        # 3 s natively. Emulated, every process start in the recovery costs ~100 ms
+        # (measured 2.2 s on a fast build host); still far below the 16 s incident.
+        self.assertLess(gap, 5.0 if PIDOF_DIR else 3.0, out)
         new = _master_pids()
         self.assertEqual(len(new), 1, 'exactly one master, got %r' % new)
         self.assertNotEqual(new[0], master)

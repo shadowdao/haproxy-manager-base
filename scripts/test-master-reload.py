@@ -101,6 +101,8 @@ FAILURE_BODY = ('Success=0\n--\n'
                 '[ALERT]    ({pid}) : config : Fatal errors found in configuration.\n'
                 '[WARNING]  (1) : Failed to load worker ({pid}) exited with code 1 (Exit)\n\n')
 BUSY_BODY = 'Another reload is still in progress.\n'
+# Verbatim from a real 3.2.31 master asked to reload while still loading.
+BUSY_BODY_32 = 'Success=0\n--\nAnother reload is still in progress.\n\n'
 
 # (socat rc, answer, verdict) -- shared by the Python and shell authority tests.
 _STALE = SUCCESS_BODY.format(pid=7, old=6).replace(
@@ -110,6 +112,7 @@ AUTHORITY_CASES = (
     (0, _STALE, 'ok'),                               # stale marker under Success=1
     (0, FAILURE_BODY.format(pid=7), 'load_failed'),
     (0, 'Success=0\n--\nSuccess=1\n[NOTICE] (1) : Loading success.\n', 'load_failed'),
+    (0, BUSY_BODY_32, 'rejected'),
     (0, 'Success=1\n--\n', 'rejected'),
     (1, 'Success=1\n--\n[ALERT] x\n', 'rejected'),  # rc!=0: retry, never roll back
     (1, SUCCESS_BODY.format(pid=7, old=6), 'rejected'),
@@ -843,12 +846,15 @@ class TestRealMaster(MasterFixture):
         self.addCleanup(self._stop)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
+            # `show proc` lists the worker before it is ready: a reload sent
+            # then is answered "Another reload is still in progress".
             p = hm.master_show_proc()
-            if p is not None and p.workers:
+            if p is not None and p.workers and \
+                    hm._master_cli_send('@1 show info', 3)[1].startswith('Name:'):
                 break
             time.sleep(0.1)
         else:
-            self.fail('real haproxy master never showed a worker in show proc')
+            self.fail('real haproxy worker never became ready')
 
     def _stop(self):
         import signal

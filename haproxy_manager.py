@@ -986,6 +986,9 @@ _RELOAD_LOAD_FAILURE_MARKERS = (
     'Failed to load worker',
 )
 _RELOAD_SUCCESS_MARKER = 'Loading success'
+# The master answers this, WITH `Success=0`, to a reload that arrives while the
+# previous load is still running: nothing was loaded or refused.
+_RELOAD_BUSY_RE = re.compile(r'^Another reload is still in progress\.\s*$', re.MULTILINE)
 _SHOW_PROC_FAILED_RE = re.compile(r'\[failed:\s*(\d+)\]')
 _RELOAD_STATUS_RE = re.compile(r'^\s*Success=(\d+)\s*$', re.MULTILINE)
 
@@ -1138,6 +1141,8 @@ def _show_proc_settled(tries=_SHOW_PROC_TRIES, pause=_SHOW_PROC_PAUSE):
 def classify_reload_answer(returncode, body, error=''):
     """('ok'|'load_failed'|'rejected', reason) for one `reload` answer."""
     text = body or ''
+    if _RELOAD_BUSY_RE.search(text):
+        return 'rejected', 'another reload is still in progress'
     # HAProxy >= 2.7 states the outcome in a `Success=N` HEADER line (the
     # first line, then `--`, then the startup log). That first status line is
     # authoritative over marker text in the log below it (a stale "Fatal
