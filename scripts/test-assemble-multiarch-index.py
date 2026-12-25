@@ -121,6 +121,21 @@ class AssembleTest(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)  # not inspectable
         self.assertEqual(c, [])
 
+    def test_require_arm64_publishes_nothing_without_a_verified_arm64(self):
+        cases = ((B, 'failure', None), (B, 'cancelled', None), (B, 'skipped', None), ('', 'success', None),
+                 (A, 'success', None), (C, 'success', {A: 'amd64', C: 'amd64'}), (B, 'success', {A: 'amd64'}))
+        for digest, outcome, arch in cases:
+            p, c = self.run_script(['--require-arm64', '--amd64', A, '--arm64', digest,
+                                    '--arm64-outcome', outcome] + self.BASE, arch=arch)
+            self.assertNotEqual(p.returncode, 0, (digest, outcome, arch))
+            self.assertEqual(c, [], (digest, outcome, arch))
+
+    def test_require_arm64_with_both_platforms_publishes(self):
+        p, c = self.run_script(['--require-arm64', '--amd64', A, '--arm64', B,
+                                '--arm64-outcome', 'success'] + self.BASE)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(c, [['-t', 'r.example/o/img:latest', 'r.example/o/img@' + A, 'r.example/o/img@' + B]])
+
     def test_all_tags_in_all_repos(self):
         p, c = self.run_script(['--amd64', A, '--arm64', B, '--arm64-outcome', 'success',
                                 '--repo', 'gitea.example/o/img', '--repo', 'ghcr.io/o/img',
@@ -158,6 +173,21 @@ class WorkflowWiring(unittest.TestCase):
     def test_no_tag_is_pushed_by_a_build_step(self):
         # tags exist only via imagetools create (the assemble script)
         self.assertNotIn('ghcr.io/shadowdao/coraza-spoa:latest\n', self.wf.split('assemble-multiarch-index.sh')[0])
+
+
+class MainImageWorkflowWiring(unittest.TestCase):
+    """build-push.yaml: arm64 is required (no amd64-only fallback)."""
+
+    def setUp(self):
+        self.wf = open(os.path.join(HERE, '..', '.gitea', 'workflows', 'build-push.yaml')).read()
+
+    def test_no_step_is_allowed_to_fail(self):
+        self.assertNotIn('continue-on-error:', self.wf)
+        self.assertEqual(self.wf.count('always()'), 2)   # the publish job's guarded `if:` and the runner cleanup
+
+    def test_assemble_and_verify_require_arm64(self):
+        self.assertIn('--require-arm64', self.wf)
+        self.assertIn('--platforms linux/amd64,linux/arm64', self.wf)
 
 
 if __name__ == '__main__':

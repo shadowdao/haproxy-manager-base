@@ -18,20 +18,111 @@ on:
 permissions:
   contents: read
 
-# Multi-arch (linux/amd64 + linux/arm64) in ONE job on the trusted x86 runner.
-# Each platform is pushed BY DIGEST (untagged) to BOTH registries, then
-# scripts/assemble-multiarch-index.sh creates :latest, :<version> and :<sha>
-# from those digests (same template as build-push-coraza.yaml; see
-# docs/arm64/IMAGE-PIPELINE-PLAN.md sections 4.1 / 4.4 in the WHP repo).
-#   * amd64 is required and built exactly as before; the Dockerfile build gate
-#     (unit suites + `haproxy -c`) runs in it. Failure = nothing published.
-#   * arm64 is continue-on-error and runs the SAME Dockerfile gate under QEMU
-#     (the gate is RUN steps, so it executes on the arm64 binary). If arm64
-#     fails or times out the tags are published amd64-only, exactly as before
-#     multi-arch, and a previous run's arm64 is never re-attached (the digest is
-#     read only from THIS run's step output).
+# Multi-arch (linux/amd64 + linux/arm64). Each platform is pushed BY DIGEST
+# (untagged) to BOTH registries, then scripts/assemble-multiarch-index.sh creates
+# :latest, :<version> and :<sha> from those digests (see docs/arm64/
+# IMAGE-PIPELINE-PLAN.md sections 4.1 / 4.4 in the WHP repo).
+#
+# Where arm64 is built (the `plan` job, scripts/select-arm64-runner.py):
+#   * natively on the `arm64` runner (rpi4-gitea) when it is online. That runner
+#     is host mode and gets NO secret and pushes nothing: it hands an OCI tarball
+#     to Build-and-Push, which pushes it from the x86 runner.
+#   * otherwise under QEMU inside Build-and-Push. This is also the answer to
+#     every doubt, including a missing RUNNER_STATUS_TOKEN secret.
+# NOT covered by the fallback (the run waits or fails, nothing is published):
+#   * the arm64 runner is busy (the job queues);
+#   * it dies mid-build, or went offline less than a minute before the check.
+#     Then "Re-run all jobs": "re-run failed jobs" keeps the old decision.
+#
+#   * BOTH platforms are required. Each runs the Dockerfile build gate (unit
+#     suites + `haproxy -c`, as RUN steps on that platform's binary) and the
+#     ELF architecture check. If either fails or times out the
+#     run FAILS and no tag is created or moved, so :latest can never silently
+#     lose arm64. Trade-off: an arm64-only problem (emulator, arm64 packages)
+#     also holds back an amd64 fix until it is solved or re-run.
 jobs:
+  plan:
+    runs-on: ephemeral
+    timeout-minutes: 10
+    outputs:
+      arm64: ${{ steps.select.outputs.arm64 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pick the arm64 builder
+        id: select
+        env:
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: python3 -I scripts/select-arm64-runner.py
+
+  # Host mode, shared with other repos, capacity 1. No secrets here (the whp
+  # repo's rule for this runner, docs/arm64/BUILD.md there). Everything the job
+  # creates (workspace output, buildx builder with its cache volume) is removed
+  # by the last step; nothing is pruned. The pulled moby/buildkit image stays.
+  arm64-native:
+    needs: plan
+    if: needs.plan.outputs.arm64 == 'native'
+    runs-on: arm64
+    timeout-minutes: 45
+    env:
+      BUILDER: hapb-ci-${{ gitea.run_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+
+      # Internal package cache (CT130 pkg-cache; canonical docs: docs/pkg-cache.md
+      # in cloud-apache-container). Used ONLY if it answers over TLS with our
+      # pinned CA; otherwise (down, unreachable, bad/expired cert) this job builds
+      # from the upstream repositories exactly as before. The base image comes
+      # from the in-house registry (repo.anhonesthost.net, weekly digest-pinned
+      # mirror of Docker Hub - mirror-base-image.yaml), not docker.io, so the
+      # pkg-cache registry mirror is never used here: repos only.
+      - name: Probe package cache
+        id: pkgcache
+        run: |
+          url=""
+          if curl -fsS --max-time 5 --cacert keys/pkg-cache/ca.crt -o /dev/null https://192.168.1.40/; then url="https://192.168.1.40"; fi
+          echo "pkg-cache: repos=${url:-<unreachable: upstream>} registry-mirror=<not used: no docker.io base (base from repo.anhonesthost.net)>"
+          [ -n "$url" ] || echo "::warning::pkg-cache unreachable - building from upstream repositories"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+      - name: Build arm64 (to an OCI tarball)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PKG_CACHE: ${{ steps.pkgcache.outputs.url }}
+        run: |
+          set -euo pipefail
+          rm -rf arm64-oci && mkdir arm64-oci
+          docker buildx rm "$BUILDER" >/dev/null 2>&1 || true
+          docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
+          docker buildx build --builder "$BUILDER" --platform linux/arm64 --progress plain \
+            --provenance=false \
+            --build-arg "VERSION=${VERSION}" --build-arg "PKG_CACHE=${PKG_CACHE}" \
+            --output type=oci,dest=arm64-oci/image.tar .
+
+      - name: Hand the image to the publish job
+        uses: actions/upload-artifact@v3.1.3
+        with:
+          name: arm64-oci
+          path: arm64-oci/image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove what this job created
+        if: always()
+        run: |
+          docker buildx rm "$BUILDER" || true
+          rm -rf arm64-oci
+
   Build-and-Push:
+    needs: [plan, arm64-native]
+    # Skipped (so nothing is published) if the native arm64 build failed.
+    if: ${{ always() && needs.plan.result == 'success' && (needs.arm64-native.result == 'success' || (needs.arm64-native.result == 'skipped' && needs.plan.outputs.arm64 == 'emulated')) }}
     runs-on: ephemeral
     timeout-minutes: 75
     steps:
@@ -55,6 +146,7 @@ jobs:
           echo "url=${url}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
+        if: needs.plan.outputs.arm64 == 'emulated'
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
@@ -111,8 +203,9 @@ jobs:
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
           echo "publishing tags: ${tags}"
 
-      # amd64: required. Pushed untagged by digest to both registries (same
-      # digest in each); tags are only created by the assemble step below.
+      # Both platforms are required. Each is pushed untagged by digest to both
+      # registries (same digest in each); tags are only created by the assemble
+      # step below, which is reached only if every step before it succeeded.
       - name: Build amd64 (push by digest)
         id: amd64
         uses: docker/build-push-action@v6
@@ -123,11 +216,10 @@ jobs:
             PKG_CACHE=${{ steps.pkgcache.outputs.url }}
           outputs: type=image,"name=repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base,ghcr.io/shadowdao/haproxy-manager-base",push-by-digest=true,name-canonical=true,push=true
 
-      # arm64: best effort (QEMU, apt-based image). Must never block or alter
-      # the amd64 tags.
+      # arm64, fallback: build here under QEMU.
       - name: Build arm64 (push by digest)
+        if: needs.plan.outputs.arm64 == 'emulated'
         id: arm64
-        continue-on-error: true
         timeout-minutes: 45
         uses: docker/build-push-action@v6
         with:
@@ -137,11 +229,41 @@ jobs:
             PKG_CACHE=${{ steps.pkgcache.outputs.url }}
           outputs: type=image,"name=repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base,ghcr.io/shadowdao/haproxy-manager-base",push-by-digest=true,name-canonical=true,push=true
 
+      # arm64, normal: push what the arm64 runner built. The Dockerfile below has
+      # no RUN step, so nothing is emulated or executed; layers and image config
+      # are the runner's.
+      - name: Fetch the natively built arm64 image
+        if: needs.plan.outputs.arm64 == 'native'
+        uses: actions/download-artifact@v3.0.2
+        with:
+          name: arm64-oci
+          path: arm64-oci
+
+      - name: Unpack the arm64 image
+        id: layout
+        if: needs.plan.outputs.arm64 == 'native'
+        run: |
+          set -euo pipefail
+          mkdir -p arm64-oci/layout arm64-oci/context
+          tar -xf arm64-oci/image.tar -C arm64-oci/layout
+          digest=$(python3 -I -c 'import json; m, = json.load(open("arm64-oci/layout/index.json"))["manifests"]; print(m["digest"])')
+          echo "FROM arm64image" > arm64-oci/context/Dockerfile
+          echo "ref=oci-layout://${PWD}/arm64-oci/layout@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Push the natively built arm64 image (by digest)
+        if: needs.plan.outputs.arm64 == 'native'
+        id: arm64_native
+        uses: docker/build-push-action@v6
+        with:
+          context: arm64-oci/context
+          platforms: linux/arm64
+          build-contexts: |
+            arm64image=${{ steps.layout.outputs.ref }}
+          outputs: type=image,"name=repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base,ghcr.io/shadowdao/haproxy-manager-base",push-by-digest=true,name-canonical=true,push=true
+
       # Per-platform ELF check BEFORE anything is tagged (2026-11-19: an "arm64"
-      # entry held x86-64 binaries). amd64 mismatch fails the job and publishes
-      # nothing. An arm64 mismatch (or a failed check) keeps arm64 OUT of the
-      # tags (amd64-only publish, as for a failed arm64 build) and the job is
-      # failed afterwards so it is not mistaken for a good multi-arch publish.
+      # entry held x86-64 binaries). A mismatch on either platform fails the job
+      # and publishes nothing.
       - name: Verify amd64 image binaries are amd64
         env:
           DIGEST: ${{ steps.amd64.outputs.digest }}
@@ -150,12 +272,9 @@ jobs:
           python3 -I scripts/verify-image-arch.py "repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base@${DIGEST}" amd64
 
       - name: Verify arm64 image binaries are arm64
-        id: arm64check
-        if: steps.arm64.outcome == 'success'
-        continue-on-error: true
         timeout-minutes: 10
         env:
-          DIGEST: ${{ steps.arm64.outputs.digest }}
+          DIGEST: ${{ steps.arm64.outputs.digest || steps.arm64_native.outputs.digest }}
         run: |
           set -euo pipefail
           python3 -I scripts/verify-image-arch.py "repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base@${DIGEST}" arm64
@@ -184,14 +303,12 @@ jobs:
       # Hardened after run 5375 (assemble hung after pushing, TTY progress, old
       # buildx): plain progress, pinned buildx, hard 10 minute step timeout.
       - name: Assemble tag indexes
-        id: assemble
         timeout-minutes: 10
         env:
           BUILDKIT_PROGRESS: plain
           AMD64_DIGEST: ${{ steps.amd64.outputs.digest }}
-          ARM64_DIGEST: ${{ steps.arm64.outputs.digest }}
-          # success only if the build AND the ELF check succeeded (a skipped check = not verified = not attached)
-          ARM64_OUTCOME: ${{ steps.arm64check.outcome == 'success' && steps.arm64.outcome || 'unverified' }}
+          ARM64_DIGEST: ${{ steps.arm64.outputs.digest || steps.arm64_native.outputs.digest }}
+          ARM64_OUTCOME: ${{ (steps.arm64.outcome == 'success' || steps.arm64_native.outcome == 'success') && 'success' || 'failure' }}
           VERSION: ${{ steps.ver.outputs.version }}
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
@@ -200,23 +317,16 @@ jobs:
           for t in $TAGS; do tag_args+=(--tag "$t"); done
           # Use the pinned buildx for create AND the script's platform inspects.
           export IMAGETOOLS="${BUILDX} imagetools"
-          out=$(scripts/assemble-multiarch-index.sh \
+          scripts/assemble-multiarch-index.sh \
+            --require-arm64 \
             --amd64 "$AMD64_DIGEST" \
             --arm64 "$ARM64_DIGEST" --arm64-outcome "$ARM64_OUTCOME" \
             --repo repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base \
             --repo ghcr.io/shadowdao/haproxy-manager-base \
-            "${tag_args[@]}" | tee /dev/stderr)
-          platforms=$(printf '%s\n' "$out" | sed -n 's/^platforms=//p' | tail -n1)
-          [ -n "$platforms" ] || { echo "::error::assemble script reported no platforms line"; exit 1; }
-          if [ "$platforms" = "linux/amd64" ]; then
-            echo "::warning::SINGLE-ARCH publish (amd64 only) on purpose: arm64 outcome was '${ARM64_OUTCOME}'. Tags carry no arm64 manifest."
-          else
-            echo "multi-arch publish: ${platforms}"
-          fi
-          echo "platforms=${platforms}" >> "$GITHUB_OUTPUT"
+            "${tag_args[@]}"
 
-      # Final gate: every tag in every registry must resolve, carry the platforms
-      # the assemble step reported, and have ONE digest across all tags and both
+      # Final gate: every tag in every registry must resolve, carry both
+      # platforms, and have ONE digest across all tags and both
       # registries (they are built from the same sources). Any miss fails the job
       # instead of trusting that the create calls "looked" fine.
       - name: Verify published tags in every registry
@@ -224,7 +334,6 @@ jobs:
         env:
           BUILDKIT_PROGRESS: plain
           TAGS: ${{ steps.tags.outputs.tags }}
-          PLATFORMS: ${{ steps.assemble.outputs.platforms }}
         run: |
           set -euo pipefail
           # Version-independent digest logic lives in the script (tested by
@@ -233,15 +342,7 @@ jobs:
           tag_args=()
           for t in $TAGS; do tag_args+=(--tag "$t"); done
           scripts/verify-published-tags.sh \
-            --platforms "$PLATFORMS" \
+            --platforms linux/amd64,linux/arm64 \
             --repo repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base \
             --repo ghcr.io/shadowdao/haproxy-manager-base \
             "${tag_args[@]}"
-
-      # Tags are already published (amd64-only) if arm64 failed verification; fail
-      # the job so that is visible instead of reading as a green multi-arch publish.
-      - name: Fail if arm64 was built but its binaries are not arm64
-        if: always() && steps.arm64.outcome == 'success' && steps.arm64check.outcome != 'success'
-        run: |
-          echo "::error::arm64 image was built but failed the ELF architecture check; tags were published amd64-only (or not at all)"
-          exit 1

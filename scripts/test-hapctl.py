@@ -1230,17 +1230,21 @@ class TestRealMasterTool(TestShimEquivalence):
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
             start_new_session=True)
         self.addCleanup(self._stop)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                if '# workers\n' in hcc.cli_send('show proc', self.sock, 2) and \
-                        hcc.haproxy_cli('show table web', socket_path=self.sock, worker=True):
-                    break
-            except hcc.HaproxyCliError:
-                pass
-            time.sleep(0.1)
-        else:
-            self.fail('real haproxy master never came up')
+        # Send nothing to `@1` before the worker is ready: the master answers
+        # "Can't find the target PID" and sometimes never closes that connection,
+        # which used up the whole wait (seen natively 1 in 100 starts, and in
+        # most starts under arm64 emulation). `show proc` lists a worker too early.
+        deadline = time.monotonic() + 30
+        while True:
+            with open(self.log.name, errors='replace') as fh:
+                text = fh.read()
+            if 'Loading success.' in text:
+                break
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                self.fail('real haproxy master never came up (exit status %r)\n%s'
+                          % (self.proc.poll(), text[-2000:]))
+            time.sleep(0.05)
+        self.assertIn('# table: web', hcc.haproxy_cli('show table web', socket_path=self.sock, worker=True))
 
     def _stop(self):
         import signal
