@@ -43,9 +43,10 @@ docker cp haproxy-manager:/haproxy/templates/hap_backend_basic.tpl \
 * The folder must stay mounted while any domain uses a template from it. A
   domain whose backend cannot be built (template missing or failing to render,
   or no servers) gets no routing rules, and a warning names the domain and
-  template. Its requests are handled as for an unconfigured host, unless a
-  wildcard domain covers the name, in which case that wildcard's backend serves
-  them. Other sites are not affected. There is no fallback to another template.
+  template. Its requests are handled as for an unconfigured host, even when a
+  wildcard domain covers the name. Other sites are not affected. There is no
+  fallback to another template. `POST /api/domain` returns 400 and changes
+  nothing when the backend cannot be built.
 * Keep real files in the folder. A symlink pointing outside it does not resolve
   inside the container.
 * Templates are read when the config is generated. After editing one, call

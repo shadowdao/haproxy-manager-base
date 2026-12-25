@@ -62,6 +62,7 @@ absolute path - see _REAL_PATH_NOTE below). Inside the image build all three
 hold. On a workstation, run it in the container instead.
 """
 
+import glob
 import logging
 import os
 import re
@@ -305,6 +306,15 @@ def seed_database(db_path):
         add_site('*.gone-wild.example.test', 'gone-wild',
                  wildcard=1, override='hap_backend_gone')
         add_site('empty.example.test', 'empty-site', servers=())
+        # The same under a routed wildcard, exact and narrower wildcard.
+        add_site('gone.wildcard.example.test', 'gone-covered', override='hap_backend_gone')
+        add_site('*.gone.wildcard.example.test', 'gone-narrow',
+                 wildcard=1, override='hap_backend_gone')
+        add_site('*.ok.gone.wildcard.example.test', 'ok-narrower', wildcard=1)
+
+        for index, path in enumerate(sorted(glob.glob('templates/hap_backend*.tpl'))):
+            add_site(f'builtin{index}.example.test', f'builtin{index}',
+                     override=os.path.basename(path)[:-len('.tpl')])
 
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.
@@ -385,6 +395,7 @@ def assert_scenario_branches(scenario_name, config_path, env_overrides):
                          'downinter 30s rise 2 fall 3\n', True),
         'spread-checks': ('\n    spread-checks 50\n', True),
         'custom-template': ('\nbackend custom-site-backend\n', True),
+        'unbuilt-under-wildcard': ('use_backend default-backend if unbuilt_host', True),
     }
     for label, (needle, should_be_present) in expected.items():
         present = needle in text

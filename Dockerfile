@@ -169,6 +169,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-nbthread-knob.py \
  && python3 /haproxy/scripts/test-http3-toggle.py \
  && python3 /haproxy/scripts/test-custom-templates.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-unbuilt-backends.py \
  && python3 /haproxy/scripts/test-health-check-timing.py \
  && python3 /haproxy/scripts/test-access-log-receiver.py \
  && python3 /haproxy/scripts/test-haproxy-stderr-relay.py \

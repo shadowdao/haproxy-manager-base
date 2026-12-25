@@ -1500,6 +1500,18 @@ def add_domain():
             cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
             existing_domain = cursor.fetchone()
 
+            candidate = [{'server_name': server['name'], 'server_address': server['address'],
+                          'server_port': server['port'], 'server_options': server.get('options')}
+                         for server in servers]
+            try:
+                render_backend(backend_name, template_override,
+                               existing_domain[1] if existing_domain else 0, candidate)
+            except Exception as e:
+                message = (f"Backend for {domain} cannot be built from template "
+                           f"{backend_template_file(template_override)}: {type(e).__name__}: {e}")
+                log_operation('add_domain', False, message)
+                return jsonify({'status': 'error', 'message': message}), 400
+
             if existing_domain:
                 # Domain exists - update it while preserving SSL settings
                 domain_id = existing_domain[0]
@@ -3782,6 +3794,46 @@ def xmlrpc_limit_settings(path='/etc/haproxy/xmlrpc_limit.conf',
     return limit, window, exempt
 
 
+def backend_template_file(template_override):
+    return ('hap_backend' if template_override is None else template_override) + '.tpl'
+
+
+def render_backend(name, template_override, ssl_enabled, servers):
+    if not servers:
+        raise ValueError('no servers')
+    context = {'name': name, 'servers': servers}
+    if template_override is None:
+        context['ssl_enabled'] = ssl_enabled
+    return template_env.get_template(backend_template_file(template_override)).render(**context)
+
+
+def wildcard_shadowed_hosts(unbuilt_hosts, unbuilt_wildcards, routed_hosts, routed_wildcards):
+    """Unbuilt names that a routed wildcard would otherwise serve.
+
+    Returns (exact names, [(suffix, routed narrower suffixes), ...]).
+    """
+    def clean(names):
+        out = set()
+        for name in names:
+            name = name.strip().lower()
+            if re.fullmatch(r'[a-z0-9_.-]+', name):
+                out.add(name)
+            else:
+                logger.error(f"cannot keep unrouted host {name!r} off a wildcard backend")
+        return out
+
+    wildcards = {w.lower() for w in routed_wildcards}
+
+    def covered(name):
+        return any(name != w and name.endswith(w) for w in wildcards)
+
+    exact = clean(unbuilt_hosts) - {h.lower() for h in routed_hosts}
+    suffixes = clean(unbuilt_wildcards) - wildcards
+    return (sorted(filter(covered, exact)),
+            [(s, sorted(w for w in wildcards if w.endswith(s)))
+             for s in sorted(filter(covered, suffixes))])
+
+
 def generate_config():
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -3902,20 +3954,6 @@ def generate_config():
         # up after the write.
         update_blocked_ips_map(promote_backup=False)
 
-        # Add Listener Block
-        listener_block = template_env.get_template('hap_listener.tpl').render(
-            crt_path = SSL_CERTS_DIR,
-            coraza_spoe_backend = coraza_spoe_backend,
-            suspension_enabled = suspension_enabled,
-            default_splash = default_splash,
-            http3_disabled = http3_disabled,
-            bridge_gateways = bridge_gateways(),
-            is_local_networks = is_local_networks(),
-            xmlrpc_limit = xmlrpc_limit,
-            xmlrpc_exempt = xmlrpc_exempt,
-        )
-        config_parts.append(listener_block)
-
         # Add Let's Encrypt
         letsencrypt_acl = template_env.get_template('hap_letsencrypt.tpl').render()
         config_parts.append(letsencrypt_acl)
@@ -3924,6 +3962,8 @@ def generate_config():
         # Every name a routing ACL is rendered for (default splash lists).
         routed_hosts = []
         routed_wildcards = []
+        unbuilt_hosts = []
+        unbuilt_wildcards = []
 
         # Add default backend rule (will be used when no domain matches)
         default_rule = "    # Default backend for unmatched domains\n    default_backend default-backend\n"
@@ -3935,38 +3975,23 @@ def generate_config():
 
         # Helper to generate backend config for a domain
         def generate_backend_for_domain(domain):
-            template_file = 'hap_backend.tpl'
-            if domain['template_override'] is not None:
-                template_file = domain['template_override'] + ".tpl"
             try:
                 cursor.execute('''
                     SELECT * FROM backend_servers WHERE backend_id = ?
                 ''', (domain['backend_id'],))
                 servers = [dict(server) for server in cursor.fetchall()]
 
-                if not servers:
-                    logger.warning(f"Domain {domain['domain']} is NOT routed: no servers for backend "
-                                   f"{domain['backend_name']} (template {template_file})")
-                    return False
-
                 if domain['template_override'] is not None:
                     logger.info(f"Template Override is set to: {domain['template_override']}")
-                    backend_block = template_env.get_template(template_file).render(
-                        name=domain['backend_name'],
-                        servers=servers
-                    )
-                else:
-                    backend_block = template_env.get_template(template_file).render(
-                        name=domain['backend_name'],
-                        ssl_enabled=domain['ssl_enabled'],
-                        servers=servers
-                    )
-                config_backends.append(backend_block)
+                config_backends.append(render_backend(
+                    domain['backend_name'], domain['template_override'],
+                    domain['ssl_enabled'], servers))
                 logger.info(f"Added backend block for: {domain['backend_name']}")
                 return True
             except Exception as e:
-                logger.warning(f"Domain {domain['domain']} is NOT routed: template {template_file} "
-                               f"failed for backend {domain['backend_name']}: {type(e).__name__}: {e}")
+                logger.warning(f"Domain {domain['domain']} is NOT routed: template "
+                               f"{backend_template_file(domain['template_override'])} failed for backend "
+                               f"{domain['backend_name']}: {type(e).__name__}: {e}")
                 return False
 
         # First pass: exact domain ACLs (higher priority - evaluated first)
@@ -3980,6 +4005,7 @@ def generate_config():
                 continue
 
             if not generate_backend_for_domain(domain):
+                unbuilt_hosts.append(domain['domain'])
                 continue
 
             try:
@@ -4002,6 +4028,7 @@ def generate_config():
                 continue
 
             if not generate_backend_for_domain(domain):
+                unbuilt_wildcards.append('.' + domain['domain'].removeprefix('*.'))
                 continue
 
             try:
@@ -4021,6 +4048,28 @@ def generate_config():
             except Exception as e:
                 logger.error(f"Error generating wildcard ACL for {domain['domain']}: {e}")
                 continue
+
+        # A domain with no backend must not fall through to a wildcard covering it.
+        unbuilt_exact, unbuilt_suffixes = wildcard_shadowed_hosts(
+            unbuilt_hosts, unbuilt_wildcards, routed_hosts, routed_wildcards)
+        if unbuilt_exact or unbuilt_suffixes:
+            config_acls.insert(0, "    use_backend default-backend if unbuilt_host\n")
+
+        # Add Listener Block
+        listener_block = template_env.get_template('hap_listener.tpl').render(
+            crt_path = SSL_CERTS_DIR,
+            coraza_spoe_backend = coraza_spoe_backend,
+            suspension_enabled = suspension_enabled,
+            default_splash = default_splash,
+            http3_disabled = http3_disabled,
+            bridge_gateways = bridge_gateways(),
+            is_local_networks = is_local_networks(),
+            xmlrpc_limit = xmlrpc_limit,
+            xmlrpc_exempt = xmlrpc_exempt,
+            unbuilt_exact = unbuilt_exact,
+            unbuilt_suffixes = unbuilt_suffixes,
+        )
+        config_parts.insert(1, listener_block)
 
         # Add ACLS
         config_parts.append('\n' .join(config_acls))
