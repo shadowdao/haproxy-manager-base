@@ -736,6 +736,15 @@ frontend web
     http-request set-path /suspended if is_suspended_domain
     use_backend default-backend if is_suspended_domain
 {%- endif %}
+{%- for name in unbuilt_exact %}
+    http-request set-var(txn.unbuilt) bool(true) if { req.hdr(host),field(1,:),lower -m str {{ name }} }
+{%- endfor %}
+{%- for suffix, narrower in unbuilt_suffixes %}
+    http-request set-var(txn.unbuilt) bool(true) if { req.hdr(host),field(1,:),lower -m end {{ suffix }} } !{ req.hdr(host),field(1,:),lower -m str -f /etc/haproxy/routed_hosts.list }{% for w in narrower %} !{ req.hdr(host),field(1,:),lower -m end {{ w }} }{% endfor %}
+{%- endfor %}
+{%- if unbuilt_exact or unbuilt_suffixes %}
+    acl unbuilt_host var(txn.unbuilt) -m bool
+{%- endif %}
 {%- if default_splash %}
 
     # Default splash for traffic that is NOT routed to any site: the server's
@@ -774,8 +783,10 @@ frontend web
     acl splash_routed_host req.hdr(host),field(1,:),lower -m end -f /etc/haproxy/routed_wildcards.list
     acl splash_acme path_beg /.well-known/acme-challenge/
     acl splash_robots path /robots.txt
-    http-request return status 200 content-type "text/plain; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/robots-unrouted.txt if !splash_routed_host !splash_acme !is_blocked_ip{% if suspension_enabled %} !is_suspended_domain{% endif %} splash_robots
-    http-request return status 404 content-type "text/html; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/default-splash.html if !splash_routed_host !splash_acme !is_blocked_ip{% if suspension_enabled %} !is_suspended_domain{% endif %} !splash_robots
+{%- for host in ['!splash_routed_host'] + (['unbuilt_host'] if unbuilt_exact or unbuilt_suffixes else []) %}
+    http-request return status 200 content-type "text/plain; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/robots-unrouted.txt if {{ host }} !splash_acme !is_blocked_ip{% if suspension_enabled %} !is_suspended_domain{% endif %} splash_robots
+    http-request return status 404 content-type "text/html; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/default-splash.html if {{ host }} !splash_acme !is_blocked_ip{% if suspension_enabled %} !is_suspended_domain{% endif %} !splash_robots
+{%- endfor %}
 {%- endif %}
 
     # CVE-2026-109618 (GHSA-w8hw-w9fx-j79w, PHP "RCE via OOM corruption"),
