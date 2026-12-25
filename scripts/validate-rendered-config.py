@@ -314,7 +314,9 @@ def seed_database(db_path):
 
         for index, path in enumerate(sorted(glob.glob('templates/hap_backend*.tpl'))):
             add_site(f'builtin{index}.example.test', f'builtin{index}',
-                     override=os.path.basename(path)[:-len('.tpl')])
+                     override=os.path.basename(path)[:-len('.tpl')],
+                     servers=(('web1', '10.0.0.10', 8080, None),
+                              ('web2', '10.0.0.11', 8080, 'None')))
 
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.

@@ -3801,6 +3801,9 @@ def backend_template_file(template_override):
 def render_backend(name, template_override, ssl_enabled, servers):
     if not servers:
         raise ValueError('no servers')
+    servers = [{**server, 'server_options': ''}
+               if server.get('server_options') in (None, 'None') else server
+               for server in servers]
     context = {'name': name, 'servers': servers}
     if template_override is None:
         context['ssl_enabled'] = ssl_enabled

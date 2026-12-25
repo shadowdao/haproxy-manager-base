@@ -4,7 +4,8 @@
 It is answered as unrouted even under a routed wildcard (measured with the real
 haproxy binary, using the routing rules generate_config() rendered), POST
 /api/domain refuses it without touching the database, and every built-in
-backend template defines the backends an exact domain's rules use.
+backend template defines the backends an exact domain's rules use. A server
+without options renders no literal None.
 
     python3 scripts/test-unbuilt-backends.py
 """
@@ -216,7 +217,10 @@ class BuiltinTemplates(unittest.TestCase):
         for path in paths:
             override = os.path.basename(path)[:-len('.tpl')]
             with self.subTest(override=override):
-                block = hm.render_backend('site', override, False, [{'server_name': 'w'}])
+                block = hm.render_backend('site', override, False, [
+                    {'server_name': 'w1', 'server_options': None},
+                    {'server_name': 'w2', 'server_options': 'None'}])
+                self.assertNotIn('None', block)
                 self.assertEqual(re.findall(r'(?m)^backend (\S+)', block),
                                  ['site-backend', 'site-sse-backend'])
 
