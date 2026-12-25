@@ -9,6 +9,12 @@ an OCI layout uses are unpacked; it must hold exactly one linux/arm64 image
 whose blobs all match their digests, with nothing fetched from elsewhere and no
 ONBUILD triggers (they would run in whatever builds FROM the published image).
 
+The Go programs that read these documents next (crane, the registries, Docker)
+match JSON keys to fields ignoring case, Unicode folds included ("Config",
+"OnBuild" spelled "ONBuild", "digest" with a long s). Rather than copy that
+rule, every object they read as a structure may only hold the exactly spelled
+keys below. Label, annotation, port and volume maps are data: any key.
+
 Prints the manifest digest, and nothing else, on stdout. Anything wrong: exit 1.
 """
 import hashlib
@@ -34,9 +40,30 @@ def require(ok, why):
         raise Refused(why)
 
 
-def _no_case_duplicates(pairs):
-    # the Go tools that read this next match JSON keys case-insensitively
-    require(len({k.lower() for k, _ in pairs}) == len(pairs), 'ambiguous (repeated) JSON keys')
+# What BuildKit writes (plus optional OCI fields). Anything else is refused, so
+# a new field in a BuildKit upgrade shows up here as a loud failure.
+INDEX = 'schemaVersion mediaType manifests annotations'
+MANIFEST = 'schemaVersion mediaType config layers annotations'
+DESCRIPTOR = 'mediaType digest size annotations platform'      # no urls, no data
+PLATFORM = 'architecture os os.version os.features variant'
+IMAGE = 'architecture os os.version os.features variant created author config rootfs history'
+RUNTIME = ('User ExposedPorts Env Entrypoint Cmd Volumes WorkingDir Labels StopSignal '
+           'ArgsEscaped Healthcheck Shell OnBuild')
+HEALTHCHECK = 'Test Interval Timeout StartPeriod StartInterval Retries'
+ROOTFS = 'type diff_ids'
+HISTORY = 'created created_by author comment empty_layer'
+
+
+def fields(obj, allowed, what):
+    """`obj`, checked to be an object with none but the `allowed` keys."""
+    require(isinstance(obj, dict), '%s is not an object' % what)
+    extra = sorted(set(obj) - set(allowed.split()))
+    require(not extra, 'unexpected key in %s: %s' % (what, ascii(extra[:3])))
+    return obj
+
+
+def _no_duplicates(pairs):
+    require(len(dict(pairs)) == len(pairs), 'repeated JSON keys')
     return dict(pairs)
 
 
@@ -61,14 +88,15 @@ def unpack(tar_path, dest):
 
 def load(path):
     with open(path, 'rb') as fh:
-        return json.loads(fh.read(), object_pairs_hook=_no_case_duplicates)
+        return json.loads(fh.read(), object_pairs_hook=_no_duplicates)
 
 
 def blob(root, desc):
     """Path of the blob a descriptor names, verified."""
+    fields(desc, DESCRIPTOR, 'a descriptor')
+    fields(desc.get('platform', {}), PLATFORM, 'a platform')
     digest = desc.get('digest')
     require(isinstance(digest, str) and DIGEST.fullmatch(digest) is not None, 'bad digest: %r' % digest)
-    require(not {k.lower() for k in desc} & {'urls', 'data'}, 'descriptor points outside the layout')
     path = os.path.join(root, 'blobs', 'sha256', digest[7:])
     require(os.path.isfile(path) and not os.path.islink(path), 'missing blob %s' % digest)
     h = hashlib.sha256()
@@ -81,21 +109,24 @@ def blob(root, desc):
 
 
 def check(root):
-    manifests = load(os.path.join(root, 'index.json')).get('manifests')
+    manifests = fields(load(os.path.join(root, 'index.json')), INDEX, 'index.json').get('manifests')
     require(isinstance(manifests, list) and len(manifests) == 1, 'index.json must list exactly one manifest')
-    top = manifests[0]
+    top = fields(manifests[0], DESCRIPTOR, 'a descriptor')
     require(top.get('mediaType') in MANIFEST_TYPES, 'not a single image manifest: %r' % top.get('mediaType'))
-    manifest = load(blob(root, top))
-    require(manifest.get('mediaType', top['mediaType']) == top['mediaType'] and 'manifests' not in manifest,
-            'manifest is not an image manifest')
+    manifest = fields(load(blob(root, top)), MANIFEST, 'the manifest')
+    require(manifest.get('mediaType', top['mediaType']) == top['mediaType'], 'manifest is not an image manifest')
     layers = manifest.get('layers')
     require(isinstance(layers, list) and layers, 'no layers')
     for layer in layers:
         blob(root, layer)
-    config = load(blob(root, manifest['config']))
+    config = fields(load(blob(root, manifest['config'])), IMAGE, 'the image config')
+    fields(config.get('rootfs', {}), ROOTFS, 'rootfs')
+    for entry in config.get('history', []):
+        fields(entry, HISTORY, 'history')
+    runtime = fields(config.get('config', {}), RUNTIME, 'the runtime config')
+    fields(runtime.get('Healthcheck', {}), HEALTHCHECK, 'Healthcheck')
     require(config.get('architecture') == 'arm64' and config.get('os') == 'linux', 'not a linux/arm64 image')
-    runtime = {k.lower(): v for k, v in (config.get('config') or {}).items()}
-    require(not runtime.get('onbuild'), 'the image has ONBUILD triggers')
+    require(not runtime.get('OnBuild'), 'the image has ONBUILD triggers')
     return top['digest']
 
 
