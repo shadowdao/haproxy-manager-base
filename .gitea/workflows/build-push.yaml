@@ -229,9 +229,11 @@ jobs:
             PKG_CACHE=${{ steps.pkgcache.outputs.url }}
           outputs: type=image,"name=repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base,ghcr.io/shadowdao/haproxy-manager-base",push-by-digest=true,name-canonical=true,push=true
 
-      # arm64, normal: push what the arm64 runner built. The Dockerfile below has
-      # no RUN step, so nothing is emulated or executed; layers and image config
-      # are the runner's.
+      # arm64, normal: publish what the arm64 runner built. That tarball is
+      # UNTRUSTED (shared host-mode runner) and this job holds the registry
+      # credentials, so it is never built FROM (that would run its ONBUILD
+      # triggers here): scripts/check-oci-layout.py validates and unpacks it,
+      # and crane only COPIES the blobs and manifest, keeping the digest.
       - name: Fetch the natively built arm64 image
         if: needs.plan.outputs.arm64 == 'native'
         uses: actions/download-artifact@v3.0.2
@@ -239,27 +241,33 @@ jobs:
           name: arm64-oci
           path: arm64-oci
 
-      - name: Unpack the arm64 image
-        id: layout
+      - name: Install pinned crane
         if: needs.plan.outputs.arm64 == 'native'
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
         run: |
           set -euo pipefail
-          mkdir -p arm64-oci/layout arm64-oci/context
-          tar -xf arm64-oci/image.tar -C arm64-oci/layout
-          digest=$(python3 -I -c 'import json; m, = json.load(open("arm64-oci/layout/index.json"))["manifests"]; print(m["digest"])')
-          echo "FROM arm64image" > arm64-oci/context/Dockerfile
-          echo "ref=oci-layout://${PWD}/arm64-oci/layout@${digest}" >> "$GITHUB_OUTPUT"
+          dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pinned-crane.XXXXXX")"
+          curl -fsSL --retry 3 --max-time 120 -o "$dir/crane.tar.gz" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  $dir/crane.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/crane.tar.gz" -C "$dir" crane
+          "$dir/crane" version
+          echo "CRANE=$dir/crane" >> "$GITHUB_ENV"
 
       - name: Push the natively built arm64 image (by digest)
         if: needs.plan.outputs.arm64 == 'native'
         id: arm64_native
-        uses: docker/build-push-action@v6
-        with:
-          context: arm64-oci/context
-          platforms: linux/arm64
-          build-contexts: |
-            arm64image=${{ steps.layout.outputs.ref }}
-          outputs: type=image,"name=repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base,ghcr.io/shadowdao/haproxy-manager-base",push-by-digest=true,name-canonical=true,push=true
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          layout="$(mktemp -d "${RUNNER_TEMP:-/tmp}/arm64-layout.XXXXXX")"
+          digest="$(python3 -I scripts/check-oci-layout.py arm64-oci/image.tar "$layout")"
+          for repo in repo.anhonesthost.net/cloud-hosting-platform/haproxy-manager-base ghcr.io/shadowdao/haproxy-manager-base; do
+            "$CRANE" push "$layout" "${repo}@${digest}"
+          done
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       # Per-platform ELF check BEFORE anything is tagged (2026-11-19: an "arm64"
       # entry held x86-64 binaries). A mismatch on either platform fails the job
