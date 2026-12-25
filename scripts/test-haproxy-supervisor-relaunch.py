@@ -8,7 +8,8 @@ fallback to ensure_haproxy.py is detected), then kills the worker with SIGABRT
 exits 134). Asserts:
 
   * the master really exits (the premise of the bug),
-  * a NEW master is serving within 3 s of that exit (it was 16 s on whp02),
+  * a NEW master is serving within 3 s of that exit (it was 16 s on whp02;
+    under arm64 emulation the bound scales with the host, see the test),
   * it was started directly from bash (the python stub never ran),
   * the recovery marker existed during the restart and is gone afterwards,
   * the supervisor log lines carry timestamps for each step,
@@ -177,10 +178,13 @@ class RelaunchTests(unittest.TestCase):
             fh.write(body)
 
     def start_master(self):
+        t0 = time.monotonic()
+        subprocess.run([HAPROXY, '-c', '-q', '-f', self.cfg], check=True)
         with open(self.log, 'ab') as lf:
             subprocess.Popen([HAPROXY, '-W', '-db', '-S', self.sock + ',level,admin', '-f', self.cfg],
                              stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
-        self.wait_for(lambda: self.serving(), 10, 'initial master serving')
+        up = self.wait_for(lambda: self.serving(), 10, 'initial master serving')
+        self.haproxy_cost = up - t0    # bare `haproxy -c` + start -> serving, on this host, now
         return _master_pids()[0]
 
     def serving(self):
@@ -222,10 +226,14 @@ class RelaunchTests(unittest.TestCase):
         gap = up - died
         self.wait_for(lambda: 'haproxy up in place' in self.sup_output(), 3, 'supervisor "up in place" line')
         out = self.sup_output()
-        print('measured relaunch time (master exit -> serving): %.2f s' % gap)
-        # 3 s natively. Emulated, every process start in the recovery costs ~100 ms
-        # (measured 2.2 s on a fast build host); still far below the 16 s incident.
-        self.assertLess(gap, 5.0 if PIDOF_DIR else 3.0, out)
+        print('measured relaunch time (master exit -> serving): %.2f s (haproxy alone %.2f s)' % (gap, self.haproxy_cost), flush=True)
+        # 3 s natively. Emulated, wall-clock time is mostly the emulator and the
+        # build host's load (CI run 257: 6.15 s on a slow runner), so the bound
+        # follows what haproxy alone just cost: 5 s on a healthy host, never more
+        # than 10 s (the incident was 16 s). Recovery was 1.7-2.9 x that cost,
+        # idle and starved.
+        bound = min(max(5.0, 4 * self.haproxy_cost), 10.0) if PIDOF_DIR else 3.0
+        self.assertLess(gap, bound, out)
         new = _master_pids()
         self.assertEqual(len(new), 1, 'exactly one master, got %r' % new)
         self.assertNotEqual(new[0], master)
@@ -242,9 +250,11 @@ class RelaunchTests(unittest.TestCase):
         seen = []
         end = time.monotonic() + 8
         while time.monotonic() < end:
-            if os.path.exists(self.marker):
+            try:
                 with open(self.marker) as fh:
                     seen.append(fh.read().split())
+            except FileNotFoundError:   # not written yet, or already cleared
+                pass
             if seen and not os.path.exists(self.marker):
                 break
             time.sleep(0.005)

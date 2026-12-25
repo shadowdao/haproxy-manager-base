@@ -8,7 +8,7 @@
 #       --amd64 sha256:<digest> \
 #       --arm64 sha256:<digest> --arm64-outcome success|failure|cancelled|skipped \
 #       --repo <registry/path> [--repo <other registry/path> ...] \
-#       --tag <tag> [--tag <tag> ...] [--builder <buildx builder>]
+#       --tag <tag> [--tag <tag> ...] [--builder <buildx builder>] [--require-arm64]
 #
 # Rules (all enforced here so the workflow stays thin and these are testable):
 #   * amd64 is mandatory. A missing/malformed amd64 digest, or an amd64 digest
@@ -19,6 +19,9 @@
 #     published amd64-only (warning, exit 0). The arm64 digest must come from
 #     THIS run's step output - the workflow never reads it from a registry tag,
 #     so a previous build's arm64 can never be re-attached to a newer amd64.
+#   * --require-arm64 (build-push.yaml) removes that fallback: whenever arm64
+#     would be left out, exit 1 and publish NOTHING. The coraza-spoa workflow
+#     does not pass it.
 #   * every --tag is created in every --repo from <repo>@<digest> sources in
 #     that same repo (both digests were pushed to every --repo by the build).
 #
@@ -27,7 +30,7 @@
 set -euo pipefail
 
 IMAGETOOLS=${IMAGETOOLS:-docker buildx imagetools}
-amd64=""; arm64=""; outcome="skipped"; builder=""
+amd64=""; arm64=""; outcome="skipped"; builder=""; require_arm64=0
 repos=(); tags=()
 
 die() { echo "assemble-multiarch-index: $*" >&2; exit 1; }
@@ -41,6 +44,7 @@ while [ $# -gt 0 ]; do
     --repo) repos+=("${2-}"); shift 2 ;;
     --tag) tags+=("${2-}"); shift 2 ;;
     --builder) builder=${2-}; shift 2 ;;
+    --require-arm64) require_arm64=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -78,6 +82,10 @@ else
       use_arm64=0; break
     fi
   done
+fi
+
+if [ "$require_arm64" = 1 ] && [ "$use_arm64" != 1 ]; then
+  die "--require-arm64: no verified arm64 image (see the warning above); refusing to publish"
 fi
 
 for r in "${repos[@]}"; do

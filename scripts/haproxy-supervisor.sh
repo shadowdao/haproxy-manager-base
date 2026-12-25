@@ -103,7 +103,12 @@ _stderr_log() { # same fallback as haproxy_manager._stderr_log_path()
     fi
 }
 
-_marker_set()   { printf '%s %s\n' "$(date +%s)" "$$" >"${MARKER}" 2>/dev/null || true; }
+# Written beside the marker and renamed over it: `>"${MARKER}"` creates the file
+# before writing it, so a reader could see it empty (arm64 CI run 258).
+_marker_set() {
+    local tmp="${MARKER}.$$"
+    { printf '%s %s\n' "$(date +%s)" "$$" >"${tmp}" && mv -f "${tmp}" "${MARKER}"; } 2>/dev/null || rm -f "${tmp}" 2>/dev/null || true
+}
 _marker_clear() { rm -f "${MARKER}" 2>/dev/null || true; }
 trap _marker_clear EXIT
 # A marker left by a supervisor that was SIGKILLed mid-recovery (`docker restart`

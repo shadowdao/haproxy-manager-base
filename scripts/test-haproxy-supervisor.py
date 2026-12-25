@@ -166,6 +166,28 @@ exit ${LAUNCH_RC:-0}
 """
 
 
+class MarkerTests(unittest.TestCase):
+    def test_marker_is_never_visible_half_written(self):
+        # slow the write down: the marker must be absent until it is complete
+        with open(SCRIPT) as fh:
+            fn = re.search(r'^_marker_set\(\).*?(?=^_marker_clear)', fh.read(), re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as d:
+            marker = os.path.join(d, 'marker')
+            p = subprocess.Popen(['bash', '-c', fn + 'printf() { : >"$MARKER.writing"; sleep 2; builtin printf "$@"; }\n'
+                                  '_marker_set'], env=dict(os.environ, MARKER=marker))
+            try:
+                end = time.monotonic() + 30
+                while not os.path.exists(marker + '.writing') and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertTrue(os.path.exists(marker + '.writing'), 'write never started')
+                self.assertFalse(os.path.exists(marker), 'marker visible before it was written')
+            finally:
+                p.wait()
+            with open(marker) as fh:
+                self.assertEqual(len(fh.read().split()), 2)
+            self.assertEqual(sorted(os.listdir(d)), ['marker', 'marker.writing'])
+
+
 class FastPathTests(SupervisorBase, unittest.TestCase):
     def setUp(self):
         super().setUp()
