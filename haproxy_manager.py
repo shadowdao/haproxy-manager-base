@@ -3876,6 +3876,50 @@ def panel_app_route(path=None, owner_uid=None):
     return {'host': host.lower(), 'upstream': upstream, 'secret': secret}
 
 
+# The route's secret line in a config file, and where the mode the config had
+# before it was first made private is kept.
+PANEL_APP_SECRET_LINE = 'set-header X-WHP-Edge-Auth '
+
+
+def _panel_app_mode_path():
+    return HAPROXY_CONFIG_PATH + '.panel-app-mode'
+
+
+def make_config_private():
+    """0600 for a config that holds (or is about to hold) the route's secret."""
+    marker = _panel_app_mode_path()
+    exists = os.path.exists(HAPROXY_CONFIG_PATH)
+    if not os.path.exists(marker):
+        mode = stat.S_IMODE(os.stat(HAPROXY_CONFIG_PATH).st_mode) if exists else 0o644
+        write_config_atomically(marker, f'{mode:o}\n')
+    if exists:
+        os.chmod(HAPROXY_CONFIG_PATH, 0o600)
+
+
+def restore_config_mode():
+    """Undo make_config_private() once no copy of the config has the secret.
+
+    Does nothing on an edge that never had the route (no marker file).
+    """
+    marker = _panel_app_mode_path()
+    try:
+        with open(marker) as fh:
+            mode = int(fh.read(), 8) & 0o777
+        paths = [p for p in (HAPROXY_CONFIG_PATH, HAPROXY_BACKUP_PATH)
+                 if os.path.exists(p)]
+        for path in paths:
+            with open(path) as fh:
+                if PANEL_APP_SECRET_LINE in fh.read():
+                    return
+        for path in paths:
+            os.chmod(path, mode)
+        os.unlink(marker)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        logger.error(f"Cannot restore the mode of {HAPROXY_CONFIG_PATH}: {e}")
+
+
 def backend_template_file(template_override):
     return ('hap_backend' if template_override is None else template_override) + '.tpl'
 
@@ -4247,8 +4291,8 @@ backend default-backend
         # With the panel app route the config holds its secret: root only. The
         # atomic writer keeps the mode of the file it replaces, and the backup
         # copies keep it too.
-        if panel_app and os.path.exists(HAPROXY_CONFIG_PATH):
-            os.chmod(HAPROXY_CONFIG_PATH, 0o600)
+        if panel_app:
+            make_config_private()
         write_config_atomically(HAPROXY_CONFIG_PATH, config_content)
         if panel_app:
             os.chmod(HAPROXY_CONFIG_PATH, 0o600)
@@ -4256,6 +4300,8 @@ backend default-backend
         # Use safe reload with validation and rollback
         success, message = reload_haproxy_safely(backup_status=backup_status)
         if success:
+            if not panel_app:
+                restore_config_mode()
             logger.info("Configuration generated and HAProxy reloaded safely")
             log_operation('generate_config', True, 'Configuration generated and HAProxy reloaded safely')
         else:

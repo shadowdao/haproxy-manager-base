@@ -82,6 +82,16 @@ frontend web
     #        when the WAF is off; wrule is "-" unless Coraza interrupted.
     log-format "%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq %hr %hs %{+Q}r cip=%[var(txn.real_ip)] id=%ID host=%[capture.req.hdr(0)] ua=%[capture.req.hdr(1)] sni=%[ssl_fc_sni] hv=%[fc_http_major] wafb=%[var(txn.waf_body)] wafe=%[var(txn.coraza.error)] wrule=%[var(txn.coraza.ruleid)] wrules=%[var(txn.coraza.rule_ids)] wscore=%[var(txn.coraza.anomaly_score)]"
 
+{%- if panel_app %}
+    # Panel app route: how much of the buffer the request line and headers take,
+    # measured BEFORE anything below rewrites the URL or deletes a header (the
+    # bytes received are what filled the buffer). Used by the completeness
+    # check for bodies without a Content-Length, further down.
+    acl panel_app_raw_host req.hdr(host),field(1,:),lower -m str {{ panel_app.host }}
+    http-request set-var(txn.panel_url) url,length if panel_app_raw_host
+    http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url) if panel_app_raw_host
+{%- endif %}
+
     # --- URI normalisation (MUST be the first path-touching block here) ---
     # Every path-based control in this frontend (the ACME health-check bypass,
     # wp-login, xmlrpc, the wp-json/batch virtual patch, the wp-admin gate, the
@@ -798,13 +808,13 @@ frontend web
     # what does not fit one buffer. With a Content-Length, complete means
     # exactly that much is buffered. Without one, wait-for-body returns only
     # at the end of the body or with a full buffer, so anything well below a
-    # buffer is complete (same reasoning as the WAF body stamp below).
+    # buffer is complete -- counting the URL and headers as received
+    # (txn.panel_head, above), or a long query fills the buffer unnoticed.
     http-request deny deny_status 413 if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body }} }
     http-request wait-for-body time {{ panel_app_body_timeout }} if panel_app_req !panel_app_browser
     http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser { req.hdr_cnt(content-length) eq 1 }
     http-request deny deny_status 413 if panel_app_req { var(txn.panel_body) -m found } !{ req.body_len,sub(txn.panel_body) eq 0 }
-    http-request set-var(txn.panel_hdrs) req.hdrs,length if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } { req.body_len gt 0 }
-    http-request deny deny_status 413 if panel_app_req { var(txn.panel_hdrs) -m found } !{ req.body_len,add(txn.panel_hdrs) lt {{ panel_app_max_body + 512 }} }
+    http-request deny deny_status 413 if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } !{ req.body_len,add(txn.panel_head) lt {{ panel_app_max_body + 512 }} }
     # Blocked and suspended keep precedence: their use_backend above comes first.
     http-request allow if panel_app_req is_blocked_ip
 {%- if suspension_enabled %}

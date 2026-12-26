@@ -134,7 +134,7 @@ class Settings(unittest.TestCase):
 
 def free_port():
     with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
+        s.bind(('0.0.0.0', 0))  # haproxy binds every address
         return s.getsockname()[1]
 
 
@@ -227,6 +227,60 @@ class Render(Rendered):
         self.assertIn(SECRET, self.render())
         self.assertEqual(os.stat(hm.HAPROXY_CONFIG_PATH).st_mode & 0o777, 0o600)
 
+    def mode(self, path):
+        return os.stat(path).st_mode & 0o777
+
+    def good_reload(self):
+        def reload(*a, **kw):
+            hm.promote_current_config_to_backup()
+            return True, 'ok'
+        hm.reload_haproxy_safely = reload
+        self.patch_attr('HAPROXY_BACKUP_PATH', self.path('haproxy.cfg.backup'))
+
+    def patch_attr(self, name, value):
+        self.addCleanup(setattr, hm, name, getattr(hm, name))
+        setattr(hm, name, value)
+
+    def test_mode_comes_back_when_the_route_is_off(self):
+        self.good_reload()
+        for previous in (0o644, 0o640):
+            self.render()
+            os.chmod(hm.HAPROXY_CONFIG_PATH, previous)
+            write_route(hm.PANEL_APP_ROUTE_PATH, doc())
+            self.render()
+            self.render()
+            for path in (hm.HAPROXY_CONFIG_PATH, hm.HAPROXY_BACKUP_PATH):
+                self.assertEqual(self.mode(path), 0o600, path)
+            os.unlink(hm.PANEL_APP_ROUTE_PATH)
+            self.assertNotIn(SECRET, self.render())
+            for path in (hm.HAPROXY_CONFIG_PATH, hm.HAPROXY_BACKUP_PATH):
+                with open(path) as fh:
+                    self.assertNotIn(SECRET, fh.read())
+                self.assertEqual(self.mode(path), previous, path)
+
+    def test_mode_stays_private_while_any_copy_has_the_secret(self):
+        self.good_reload()
+        write_route(hm.PANEL_APP_ROUTE_PATH, doc())
+        self.render()
+        os.unlink(hm.PANEL_APP_ROUTE_PATH)
+        # The new config is refused: the known-good copy still has the secret.
+        hm.reload_haproxy_safely = lambda *a, **kw: (False, 'refused')
+        with self.assertRaises(Exception):
+            hm.generate_config()
+        self.assertEqual(self.mode(hm.HAPROXY_CONFIG_PATH), 0o600)
+        self.assertEqual(self.mode(hm.HAPROXY_BACKUP_PATH), 0o600)
+        # Reload accepted but the copy was not replaced: still private.
+        hm.reload_haproxy_safely = lambda *a, **kw: (True, 'ok')
+        self.render()
+        self.assertEqual(self.mode(hm.HAPROXY_CONFIG_PATH), 0o600)
+
+    def test_mode_untouched_where_the_route_was_never_on(self):
+        self.good_reload()
+        self.render()
+        os.chmod(hm.HAPROXY_CONFIG_PATH, 0o600)
+        self.render()
+        self.assertEqual(self.mode(hm.HAPROXY_CONFIG_PATH), 0o600)
+
     def test_host_that_is_a_site_is_not_rendered(self):
         write_route(hm.PANEL_APP_ROUTE_PATH, doc())
         self.add_domain('Panel.Example.net', 'site')
@@ -314,14 +368,26 @@ class H2:
         self.sock.sendall(len(payload).to_bytes(3, 'big') + bytes([kind, flags])
                           + stream.to_bytes(4, 'big') + payload)
 
-    def stall(self, stream, path, sent, length=None):
+    @staticmethod
+    def string(text):
+        size, out = len(text), []
+        if size < 127:
+            out = [size]
+        else:
+            out, size = [127], size - 127
+            while size >= 128:
+                out.append(size % 128 | 128)
+                size //= 128
+            out.append(size)
+        return bytes(out) + text.encode()
+
+    def stall(self, stream, path, sent, length=None, method='POST', extra=()):
         """POST with `sent` bytes of body and never an end of stream."""
-        fields = [(':method', 'POST'), (':scheme', 'https'), (':path', path),
-                  (':authority', HOST), ('x-hold', '1')]
+        fields = [(':method', method), (':scheme', 'https'), (':path', path),
+                  (':authority', HOST), ('x-hold', '1')] + list(extra)
         if length is not None:
             fields.append(('content-length', str(length)))
-        block = b''.join(bytes([0, len(n)]) + n.encode() + bytes([len(v)]) + v.encode()
-                         for n, v in fields)
+        block = b''.join(b'\x00' + self.string(n) + self.string(v) for n, v in fields)
         self.frame(1, 4, stream, block)
         deadline = time.time() + 2
         while sent and stream not in self.status and time.time() < deadline:
@@ -453,49 +519,55 @@ class Live(Rendered):
         with sqlite3.connect(hm.DB_FILE) as conn:
             for ip in blocked:
                 conn.execute('INSERT INTO blocked_ips (ip_address) VALUES (?)', (ip,))
-        cfg = self.render()
-        self.http_port, self.https_port = free_port(), free_port()
-        lists = {'cloudflare_ips.list': '\n'.join(cloudflare),
-                 'trusted_proxies.list': '127.0.0.3', 'trusted_ips.list': '',
-                 'trusted_ips.map': '', 'wpadmin_gate_exempt.list': '',
-                 'suspended_domains.list': '\n'.join(suspended), 'proxy_auth.map': '',
-                 'routed_hosts.list': None, 'routed_wildcards.list': None,
-                 'blocked_ips.map': None, 'coraza-spoe.cfg': None}
-        for name, content in lists.items():
-            if content is not None:
-                with open(self.path(name), 'w') as fh:
-                    fh.write(content + '\n' if content else '')
-            cfg = cfg.replace('/etc/haproxy/' + name, self.path(name))
-        cfg = cfg.replace('0.0.0.0:80\n', '0.0.0.0:%d\n' % self.http_port)
-        cfg = cfg.replace('0.0.0.0:443 ', '0.0.0.0:%d ' % self.https_port)
-        cfg = cfg.replace('127.0.0.1:8404', '127.0.0.1:%d' % free_port())
-        cfg = cfg.replace('/haproxy/errors', os.path.join(MODULE_DIR, 'errors'))
-        cfg = re.sub(r'(?m)^\s*(chroot|user|group|daemon|pidfile|stats-file)\b.*\n', '', cfg)
-        cfg = re.sub(r'(?m)^(\s*)log\s+/log\.sock .*$', r'\1log stdout format raw local2 info', cfg)
-        cfg = re.sub(r'(?m)^\s*(option spop-check)\n', '', cfg)
-        cfg = re.sub(r'(server coraza-spoa \S+).*', r'\1', cfg)
-        # Test clients are on loopback, which is_local would exempt from every limit.
-        cfg = re.sub(r'(?m)^(\s*acl is_local src) .*$', r'\1 192.0.2.250', cfg)
-        # Production trusts the system CA store; the test CA is not in it.
-        self.assertIn(' ssl verify required ca-file @system-ca ', cfg)
-        cfg = cfg.replace('@system-ca', self.path('ca/ca.pem'))
-        with open(self.path('run.cfg'), 'w') as fh:
-            fh.write(cfg)
-        check = subprocess.run([HAPROXY, '-c', '-f', self.path('run.cfg')],
-                               capture_output=True, text=True, timeout=30)
-        self.assertEqual(check.returncode, 0, check.stderr)
-        self.log = open(self.path('haproxy.log'), 'w')
-        self.addCleanup(self.log.close)
-        self.proc = subprocess.Popen([HAPROXY, '-db', '-f', self.path('run.cfg')],
-                                     stdout=self.log, stderr=self.log)
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            try:
-                socket.create_connection(('127.0.0.1', self.https_port), 1).close()
-                return cfg
-            except OSError:
-                time.sleep(0.05)
-        self.fail('haproxy did not start')
+        rendered = self.render()
+        # A port can be taken between choosing and binding it; choose again.
+        for _ in range(3):
+            cfg = rendered
+            self.http_port, self.https_port = free_port(), free_port()
+            lists = {'cloudflare_ips.list': '\n'.join(cloudflare),
+                     'trusted_proxies.list': '127.0.0.3', 'trusted_ips.list': '',
+                     'trusted_ips.map': '', 'wpadmin_gate_exempt.list': '',
+                     'suspended_domains.list': '\n'.join(suspended), 'proxy_auth.map': '',
+                     'routed_hosts.list': None, 'routed_wildcards.list': None,
+                     'blocked_ips.map': None, 'coraza-spoe.cfg': None}
+            for name, content in lists.items():
+                if content is not None:
+                    with open(self.path(name), 'w') as fh:
+                        fh.write(content + '\n' if content else '')
+                cfg = cfg.replace('/etc/haproxy/' + name, self.path(name))
+            cfg = cfg.replace('0.0.0.0:80\n', '0.0.0.0:%d\n' % self.http_port)
+            cfg = cfg.replace('0.0.0.0:443 ', '0.0.0.0:%d ' % self.https_port)
+            cfg = cfg.replace('127.0.0.1:8404', '127.0.0.1:%d' % free_port())
+            cfg = cfg.replace('/haproxy/errors', os.path.join(MODULE_DIR, 'errors'))
+            cfg = re.sub(r'(?m)^\s*(chroot|user|group|daemon|pidfile|stats-file)\b.*\n', '', cfg)
+            cfg = re.sub(r'(?m)^(\s*)log\s+/log\.sock .*$', r'\1log stdout format raw local2 info', cfg)
+            cfg = re.sub(r'(?m)^\s*(option spop-check)\n', '', cfg)
+            cfg = re.sub(r'(server coraza-spoa \S+).*', r'\1', cfg)
+            # Test clients are on loopback, which is_local would exempt from every limit.
+            cfg = re.sub(r'(?m)^(\s*acl is_local src) .*$', r'\1 192.0.2.250', cfg)
+            # Production trusts the system CA store; the test CA is not in it.
+            self.assertIn(' ssl verify required ca-file @system-ca ', cfg)
+            cfg = cfg.replace('@system-ca', self.path('ca/ca.pem'))
+            with open(self.path('run.cfg'), 'w') as fh:
+                fh.write(cfg)
+            check = subprocess.run([HAPROXY, '-c', '-f', self.path('run.cfg')],
+                                   capture_output=True, text=True, timeout=30)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.log = open(self.path('haproxy.log'), 'w')
+            self.addCleanup(self.log.close)
+            self.proc = subprocess.Popen([HAPROXY, '-db', '-f', self.path('run.cfg')],
+                                         stdout=self.log, stderr=self.log)
+            deadline = time.time() + 20
+            while time.time() < deadline and self.proc.poll() is None:
+                try:
+                    socket.create_connection(('127.0.0.1', self.https_port), 1).close()
+                    return cfg
+                except OSError:
+                    time.sleep(0.05)
+            self.proc.kill()
+            self.proc.wait(10)
+        with open(self.path('haproxy.log')) as fh:
+            self.fail('haproxy did not start: ' + fh.read()[-2000:])
 
     def req(self, path, method='GET', host=HOST, headers=None, body=None,
             source='127.0.0.2', tls=True):
@@ -762,6 +834,96 @@ class Live(Rendered):
                     self.assertEqual(len(answers), 90)
                     self.assertLessEqual(set(answers), {413, 429})
                     self.others_still_served()
+
+    # Review 145: whatever else fills the buffer (a long query, a long header,
+    # even one that the edge later rewrites or deletes) must not make an
+    # unfinished body without a length look complete.
+    LONG = {
+        'query': ('?x=' + 'a', 1, ()),
+        'query that shrinks when normalised': ('?x=' + '%41', 3, ()),
+        'path that shrinks when normalised': ('/.', 2, ()),
+        'header': ('x-pad', 1, ()),
+        'header the edge deletes': ('x-forwarded-for', 1, ()),
+    }
+
+    def long_request(self, kind, size):
+        piece, width, _ = self.LONG[kind]
+        path, extra = '/oauth/register', []
+        if kind.startswith('query'):
+            path += '?x=' + piece[3:] * (size // width)
+        elif kind.startswith('path'):
+            path = '/oauth' + piece * (size // width) + '/register'
+        else:
+            extra = [(piece, 'a' * size)]
+        return path, extra
+
+    def unfinished(self, h2, kind, size, body):
+        """One request whose body never ends; True if the panel saw it."""
+        path, extra = self.long_request(kind, size)
+        before = len(self.held)
+        if h2:
+            conn = H2(self.https_port, self.path('ca/ca.pem'), '127.0.0.2')
+            sock = conn.sock
+            conn.stall(1, path, body, extra=extra)
+            conn.wait(1, 0.25)
+        else:
+            ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+            ctx.check_hostname = False
+            sock = ctx.wrap_socket(socket.create_connection(
+                ('127.0.0.1', self.https_port), 8, source_address=('127.0.0.2', 0)),
+                server_hostname=HOST)
+            head = 'POST %s HTTP/1.1\r\nHost: %s\r\nX-Hold: 1\r\n' % (path, HOST)
+            head += ''.join('%s: %s\r\n' % f for f in extra)
+            head += 'Transfer-Encoding: chunked\r\n\r\n'
+            chunk = '%x\r\n%s\r\n' % (body, 'a' * body) if body else ''
+            sock.sendall((head + chunk).encode())
+            self.answers([sock], 1, limit=0.25)
+        sock.close()
+        return len(self.held) > before
+
+    def sweep(self, kind):
+        for waf in (False, True):
+            self.stop()
+            self.release.clear()
+            keep = os.environ['HAPROXY_CORAZA_SPOE_BACKEND']
+            self.start(env={} if waf else {'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+            os.environ['HAPROXY_CORAZA_SPOE_BACKEND'] = keep
+            forwarded = [(h2, size, body)
+                         for h2 in (False, True)
+                         for size in (9000, 11000, 12500, 13500, 14500)
+                         for body in (0, 1000, 3000, 5000)
+                         if self.unfinished(h2, kind, size, body)]
+            self.assertEqual(forwarded, [], '%s waf=%s: (h2, size, body)' % (kind, waf))
+
+    def test_long_query_does_not_hide_an_unfinished_body(self):
+        self.sweep('query')
+
+    def test_shrinking_query_does_not_hide_an_unfinished_body(self):
+        self.sweep('query that shrinks when normalised')
+
+    def test_shrinking_path_does_not_hide_an_unfinished_body(self):
+        self.sweep('path that shrinks when normalised')
+
+    def test_long_header_does_not_hide_an_unfinished_body(self):
+        self.sweep('header')
+
+    def test_deleted_header_does_not_hide_an_unfinished_body(self):
+        self.sweep('header the edge deletes')
+
+    def test_complete_requests_without_a_length_still_work(self):
+        self.start()
+        for body in (b'abc', b'x' * 8000):
+            chunked = b'%x\r\n%s\r\n0\r\n\r\n' % (len(body), body)
+            ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+            ctx.check_hostname = False
+            sock = ctx.wrap_socket(socket.create_connection(
+                ('127.0.0.1', self.https_port), 8), server_hostname=HOST)
+            self.socks.append(sock)
+            sock.sendall(('POST /mcp?q=%s HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: '
+                          'chunked\r\n\r\n' % ('a' * 2000, HOST)).encode() + chunked)
+            self.assertEqual(self.answers([sock], 1), [200], len(body))
+            self.assertEqual(self.seen[-1]['path'][:5], '/mcp?')
+        self.assertEqual(self.req('/mcp?q=' + 'a' * 4000)[0], 200)
 
     def test_stalled_uploads_with_the_waf_on(self):
         self.start()

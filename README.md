@@ -600,14 +600,22 @@ For that exact host (case and port ignored), then `GET /api/regenerate`:
   503): the panel allows 64 from the edge's one address.
 - `multipart/*` request bodies are refused (400).
 - The body is buffered whole before the panel is contacted: at most 12 KB (413;
-  less if the headers are unusually large) and within 10 s (408). A stalled
-  upload never reaches the panel.
+  less if the URL and headers are unusually large) and within 10 s (408). A
+  stalled upload never reaches the panel.
+- With the WAF on, `option http-buffer-request` waits first: a stalled upload
+  smaller than the buffer gets its 408 only after 30 s (`timeout
+  http-request`, shared by every site), and is not counted in the 16 until
+  then. It still never reaches the panel.
+- During a graceful reload the old and new HAProxy processes each have their
+  own limits, so the panel can briefly see more than 56 connections.
 - `X-WHP-Route-Probe` is passed to the panel and its `X-WHP-Route-Proof` answer
   back (the panel's turn-on check).
 - No access-log line for `/oauth/authorize` and `/oauth/code` requests that
   carry a query string.
 - Not rendered if `host` is a routed site, or if the file is invalid (logged).
-- While rendered, `haproxy.cfg` is mode 0600 (it contains the secret).
+- While rendered, `haproxy.cfg` is mode 0600 (it contains the secret). After the
+  route is turned off and a reload has succeeded, so that neither it nor its
+  backup holds the secret, the earlier mode comes back.
 - `GET /api/capabilities` lists `panel-app-route`.
 
 ## Default Splash (unrouted hosts)
