@@ -11,9 +11,8 @@ Measured 2026-10-09 on haproxy 3.0.11 + coraza-spoa v0.7.1 + CRS 4.25.0
     A 14-byte `content=$a($b)` POST (CRS 933180, an ENFORCED rule) passed
     uninspected when its body was written in a second send(); a body sent 2s
     late, or after `Expect: 100-continue`, was never inspected at all.
-  * Coraza+CRS costs ~3.3 ms per KB of body. The SPOE `timeout processing`
-    is 100 ms and FAILS OPEN, so raising tune.bufsize to 32 KB turned a
-    payload at byte 0 of a 30 KB base64 body into a bypass. bufsize is a
+  * Coraza+CRS costs ~3.3 ms per KB of base64 body, more for structured
+    content, and the SPOE `timeout processing` bounds the wait. bufsize is a
     security limit, not a performance knob.
   * coraza-spoa's SPOP library refuses frames > 65535 bytes, and Coraza's
     SecRequestBodyLimitAction Reject 413s even under DetectionOnly, so the
@@ -173,6 +172,15 @@ class ListenerWithCoraza(unittest.TestCase):
         self.assertEqual(len(sets), 1)
         self.assertIn('%[var(txn.waf_body)]', sets[0])
         self.assertFalse([l for l in self.lines if re.search(r'add-header\s+X-WHP-WAF-Body', l, re.I)])
+
+    def test_processing_timeout_covers_a_full_buffer(self):
+        """100 ms was shorter than the inspection of some bodies that fit the
+        buffer; the request is forwarded when the timeout passes."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
+                               'templates', 'hap_coraza_spoe_engine.tpl')) as fh:
+            found = re.findall(r'^\s*timeout\s+processing\s+(\d+)ms\s*$', fh.read(), re.M)
+        self.assertEqual(len(found), 1)
+        self.assertGreaterEqual(int(found[0]), 500)
 
     def test_access_log_carries_coverage_fields(self):
         lf = [l for l in self.lines if l.startswith('log-format ')]

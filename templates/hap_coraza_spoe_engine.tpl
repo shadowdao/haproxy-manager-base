@@ -34,7 +34,10 @@ spoe-agent coraza
 
     timeout     hello       2s
     timeout     idle        2m
-    timeout     processing  100ms
+    # Inspecting a body near the buffer limit takes well over 100 ms for some
+    # content (structured bodies, many arguments), and longer on a busy host.
+    # This bounds how long a request waits for the WAF's answer.
+    timeout     processing  500ms
 
     use-backend coraza-spoa-backend
 
