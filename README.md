@@ -519,6 +519,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `HAPROXY_API_KEY` | API key for authentication (optional) | None (no auth) |
+| `HAPROXY_MAX_RELOADS` | Reloads an old worker may survive (while connections are still open on it) before it is killed; 1-1000. See docs/upgrade-haproxy-3.4.md | `30` |
 | `HAPROXY_CUSTOM_TEMPLATE_DIR` | Folder inside the container searched for `template_override` templates after the built-in ones. See "Custom Templates" | `/haproxy/custom-templates` |
 | `HAPROXY_DEFAULT_PAGE_TITLE` | Title for the default page | Site Not Configured |
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |

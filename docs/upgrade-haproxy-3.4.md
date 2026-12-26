@@ -41,14 +41,24 @@ checks below.**
    | `abortonclose` | on. A client leaving early lets a request past the WAF | off |
    | `balance` | `random` | `roundrobin` |
    | SNI to `ssl` servers and checks | the request's `Host` | none unless you set `sni` |
-   | old workers after reloads | killed after 50 | no limit |
    | DNS address families | IPv6 only when a route is proven | both |
    | CPU policy, thread groups | `performance`, 16 per group | `first-usable-node`, 64 |
 
    A backend or server line that sets its own `balance`, `sni`, `sni-auto` or
    `option abortonclose` still wins. **Do not set `option abortonclose`** on a
    site behind the WAF.
-4. **Changes that are not switched back** (from the documentation and changelog):
+4. **Old workers are now limited - new compared with 3.2.** After a reload the
+   old worker keeps serving the connections it has, including WebSocket and SSE
+   sessions. 3.2 had no limit on how many such workers could pile up (its
+   built-in limit was effectively none); 3.4 defaults to 50. This image sets
+   **30**: a worker is killed, cutting its remaining connections, once it has
+   survived more than 30 reloads. There is no time limit: a one-hour session is
+   only cut if there are more than 30 reloads (API changes, certificate
+   renewals) during that hour. Count yours; if it can be more, set
+   `HAPROXY_MAX_RELOADS` higher and allow about one extra worker of memory per
+   step (`docker stats`, roughly 25 MB per worker on a one-thread edge with
+   ~90 backends, several times that with many threads).
+5. **Changes that are not switched back** (from the documentation and changelog):
    - HTTP/2 clients that misbehave get a graceful close from 75% of the glitch
      threshold (38 of 50).
    - A `Host` carrying the scheme's default port is normalised in more cases;

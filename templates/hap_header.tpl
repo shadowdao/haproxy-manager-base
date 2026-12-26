@@ -136,10 +136,15 @@ global
     tune.h2.fe.glitches-threshold 50
 
     # --- Keep 3.2 behaviour where 3.3/3.4 changed a global default ----------
-    # 3.3+ kills a worker that has survived 50 reloads (no limit before). Every
-    # API change reloads, so long WebSocket / SSE streams on old workers would
-    # be cut.
-    mworker-max-reloads 2147483647
+    # An old worker lives on while it still has connections, and each costs
+    # memory (~25 MB on a one-thread edge with ~90 backends, more with more
+    # threads), so their number is bounded: a worker is killed once it has
+    # survived this many reloads, cutting whatever it still carries. 3.2 had
+    # NO limit; 3.4 defaults to 50. 30 x 25 MB fits beside the running edge in
+    # 1 GB. A count, not a time: a 1 h WebSocket/SSE session survives unless
+    # there are more than this many reloads during it. HAPROXY_MAX_RELOADS
+    # changes it. No `hard-stop-after`: it would cut long sessions by age.
+    mworker-max-reloads {{ max_reloads | default(30, true) }}
     # 3.3 made DNS IPv6 depend on a route being proven; accept both as before.
     dns-accept-family ipv4,ipv6
     # 3.4 changed the CPU policy and split threads into groups of 16.

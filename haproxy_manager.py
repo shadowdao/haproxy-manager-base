@@ -3889,6 +3889,18 @@ def parse_nbthread(raw):
         return None
     return int(raw)
 
+def parse_max_reloads(raw):
+    """HAPROXY_MAX_RELOADS -> int 1..1000, or None (= the template's default).
+
+    Same fail-safe as HAPROXY_NBTHREAD: a bad value is ignored, never rendered."""
+    raw = (raw or '').strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= 1000:
+        logger.warning(f"Ignoring HAPROXY_MAX_RELOADS={raw!r}: expected an integer 1-1000")
+        return None
+    return int(raw)
+
 # HAPROXY_BRIDGE_GATEWAY entries already warned about: bridge_gateways() runs
 # on every config regeneration, so warn once per bad entry, not every time.
 _BRIDGE_GATEWAY_WARNED = set()
@@ -4269,6 +4281,8 @@ def build_config(cursor, leave_out=frozenset()):
     # not rendered = HAProxy's automatic choice, byte-identical config.
     nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
 
+    max_reloads = parse_max_reloads(os.environ.get('HAPROXY_MAX_RELOADS'))
+
     xmlrpc_limit, xmlrpc_window, xmlrpc_exempt = xmlrpc_limit_settings()
 
     warn_shadowed_custom_templates()
@@ -4279,6 +4293,7 @@ def build_config(cursor, leave_out=frozenset()):
         syslog_target = syslog_target,
         nbthread = nbthread,
         coraza_spoe_backend = coraza_spoe_backend,
+        max_reloads = max_reloads,
     )
     config_parts.append(default_headers)
 

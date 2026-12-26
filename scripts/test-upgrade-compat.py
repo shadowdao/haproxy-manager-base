@@ -9,6 +9,7 @@ template (path deny rules, http-server-close, long tunnel timeouts, no
   - no automatic SNI to those TLS servers, neither for traffic nor checks
   - servers take turns (roundrobin)
   - a protocol upgrade tunnels through
+  - old workers are bounded, and a session outlives exactly that many reloads
 
 Skipped without haproxy unless REQUIRE_REAL_HAPROXY=1.
 
@@ -21,6 +22,7 @@ import os
 import socket
 import ssl
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -178,6 +180,89 @@ class CustomTemplate(harness.Live):
             chunk = sock.recv(1024)
             self.assertTrue(chunk, data)
             data += chunk
+
+
+@unittest.skipUnless(harness.HAPROXY or harness.REQUIRE, 'no haproxy binary')
+class OldWorkers(unittest.TestCase):
+    """The rendered `mworker-max-reloads`, run by a real master."""
+
+    def rendered(self, **kw):
+        out = harness.hm.template_env.get_template('hap_header.tpl').render(
+            cluster_secret=None, syslog_target='/log.sock', coraza_spoe_backend=None, **kw)
+        return [l.strip() for l in out.splitlines()
+                if l.strip().startswith('mworker-max-reloads')]
+
+    def test_bounded_by_default_and_settable(self):
+        self.assertEqual(self.rendered(), ['mworker-max-reloads 30'])
+        self.assertEqual(self.rendered(max_reloads=None), ['mworker-max-reloads 30'])
+        parse = harness.hm.parse_max_reloads
+        self.assertEqual(self.rendered(max_reloads=parse('200')), ['mworker-max-reloads 200'])
+        for bad in (None, '', '0', '-1', '1001', 'x', '5\nfoo'):
+            self.assertIsNone(parse(bad), bad)
+
+    def test_a_session_survives_the_limit_and_no_more(self):
+        limit = 3
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cli = os.path.join(tmp.name, 'master.sock')
+        echo = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(echo.close)
+
+        def serve():
+            conn, _ = echo.accept()
+            while True:
+                data = conn.recv(100)
+                if not data:
+                    return
+                conn.sendall(data)
+        threading.Thread(target=serve, daemon=True).start()
+        port = harness.free_port()
+        cfg = os.path.join(tmp.name, 'haproxy.cfg')
+        with open(cfg, 'w') as fh:
+            fh.write('global\n    %s\ndefaults\n    mode tcp\n    timeout connect 5s\n'
+                     '    timeout client 1h\n    timeout server 1h\n'
+                     'listen tunnel\n    bind 127.0.0.1:%d\n    server s 127.0.0.1:%d\n'
+                     % (self.rendered(max_reloads=limit)[0], port, echo.getsockname()[1]))
+        proc = subprocess.Popen([harness.HAPROXY, '-W', '-db', '-S', cli, '-f', cfg],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+
+        def master(command):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(10)
+                s.connect(cli)
+                s.sendall(command + b'\n')
+                s.shutdown(socket.SHUT_WR)
+                out = b''
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        return out
+                    out += chunk
+
+        def alive(sock):
+            try:
+                sock.sendall(b'x')
+                return sock.recv(1) == b'x'
+            except OSError:
+                return False
+
+        for _ in range(100):
+            try:
+                session = socket.create_connection(('127.0.0.1', port), 5)
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.addCleanup(session.close)
+        self.assertTrue(alive(session))
+        for reload in range(1, limit + 1):
+            self.assertIn(b'Success=1', master(b'reload'))
+            time.sleep(0.5)
+            self.assertTrue(alive(session), 'cut after %d reloads' % reload)
+        self.assertIn(b'Success=1', master(b'reload'))
+        time.sleep(1.5)
+        self.assertFalse(alive(session), 'the old worker outlived the limit')
 
 
 for _name in dir(harness.Live):
