@@ -326,6 +326,15 @@ def seed_database(db_path):
         add_site('stored-override.example.test', 'stored-override', override='hap_header')
         add_site('stored domain.example.test', 'stored-domain')
 
+        # Every character class a backend and server name may hold, and stored
+        # duplicates that would otherwise define a backend twice.
+        add_site('names.example.test', 'Ab-1_2.c:d',
+                 servers=(('Ab-1_2.c:d', '10.0.0.10', 8080, 'check'),
+                          ('-.:_', '10.0.0.11', 8080, 'check')))
+        add_site('dup-name.example.test', 'site-one ')
+        add_site('dup-sse.example.test', 'site-one-sse')
+        add_site('dup-fixed.example.test', 'default')
+
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.
         cur.execute(

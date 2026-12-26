@@ -278,8 +278,9 @@ def init_db():
 # ---------------------------------------------------------------------------
 _DOMAIN_RE = re.compile(r'[\w.*\[\]][\w.*:\[\]-]{0,254}')
 _BACKEND_NAME_RE = re.compile(r'[A-Za-z0-9_.:-]{1,255}')
-_SERVER_NAME_RE = re.compile(r'[\w.:*@+-]{1,255}')
-_SERVER_ADDRESS_RE = re.compile(r'[\w.:@/\[\]-]{1,255}')
+# The characters HAProxy permits in a server or proxy name.
+_SERVER_NAME_RE = _BACKEND_NAME_RE
+_SERVER_ADDRESS_RE = re.compile(r'[A-Za-z0-9_.:@/\[\]-]{1,255}')
 # Printable ASCII and tab. No '$': HAProxy expands variables in quoted strings.
 _SERVER_OPTIONS_RE = re.compile(r'[\t\x20-\x23\x25-\x7e]*')
 
@@ -332,6 +333,20 @@ def clean_server_options(value):
     if quote or escaped:
         raise ValueError(f'invalid server options: unbalanced quote or escape: {value!r}')
     return value
+
+
+def clean_backend_name(value):
+    return _clean(value, _BACKEND_NAME_RE, 'backend name')
+
+
+def clean_server(server):
+    """A backend_servers row (or the same keys from a request), checked."""
+    return {**server,
+            'server_name': _clean(server.get('server_name'), _SERVER_NAME_RE, 'server name'),
+            'server_address': _clean(server.get('server_address'), _SERVER_ADDRESS_RE,
+                                     'server address'),
+            'server_port': clean_server_port(server.get('server_port')),
+            'server_options': clean_server_options(server.get('server_options'))}
 
 
 def clean_ip_or_cidr(value):
@@ -1593,7 +1608,8 @@ def add_domain():
         return jsonify({'status': 'error', 'message': 'Domain and backend_name are required'}), 400
 
     try:
-        clean_domain(domain)
+        domain = clean_domain(domain)
+        backend_name = clean_backend_name(backend_name)
     except ValueError as e:
         log_operation('add_domain', False, str(e))
         return jsonify({'status': 'error', 'message': str(e)}), 400
@@ -1606,12 +1622,15 @@ def add_domain():
             cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
             existing_domain = cursor.fetchone()
 
-            candidate = [{'server_name': server['name'], 'server_address': server['address'],
-                          'server_port': server['port'], 'server_options': server.get('options')}
+            candidate = [{'server_name': server.get('name'),
+                          'server_address': server.get('address'),
+                          'server_port': server.get('port'),
+                          'server_options': server.get('options')}
                          for server in servers]
             try:
+                cleaned = [clean_server(server) for server in candidate]
                 render_backend(backend_name, template_override,
-                               existing_domain[1] if existing_domain else 0, candidate)
+                               existing_domain[1] if existing_domain else 0, cleaned)
             except Exception as e:
                 message = (f"Backend for {domain} cannot be built from template "
                            f"{backend_template_file(template_override)}: {type(e).__name__}: {e}")
@@ -1661,13 +1680,14 @@ def add_domain():
                 logger.info(f"Added new domain {domain}")
 
             # Add/update backend servers
-            for server in servers:
+            for server, given in zip(cleaned, candidate):
+                options = None if given['server_options'] is None else server['server_options']
                 cursor.execute('''
                     INSERT INTO backend_servers
                     (backend_id, server_name, server_address, server_port, server_options)
                     VALUES (?, ?, ?, ?, ?)
-                ''', (backend_id, server['name'], server['address'],
-                     server['port'], server.get('options')))
+                ''', (backend_id, server['server_name'], server['server_address'],
+                     server['server_port'], options))
 
         # Close cursor and connection
         cursor.close()
@@ -2807,6 +2827,11 @@ def remove_domain():
             cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
             domain_result = cursor.fetchone()
 
+            if not domain_result and isinstance(domain, str):
+                domain = domain.strip()
+                cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
+                domain_result = cursor.fetchone()
+
             if not domain_result:
                 log_operation('remove_domain', False, f'Domain {domain} not found')
                 return jsonify({'status': 'error', 'message': 'Domain not found'}), 404
@@ -2999,6 +3024,11 @@ def remove_blocked_ip():
             cursor = conn.cursor()
             cursor.execute('SELECT id FROM blocked_ips WHERE ip_address = ?', (ip_address,))
             ip_result = cursor.fetchone()
+
+            if not ip_result and isinstance(ip_address, str):
+                ip_address = ip_address.strip()
+                cursor.execute('SELECT id FROM blocked_ips WHERE ip_address = ?', (ip_address,))
+                ip_result = cursor.fetchone()
             
             if not ip_result:
                 log_operation('remove_blocked_ip', False, f'IP {ip_address} not found in blocked list')
@@ -4039,6 +4069,11 @@ def restore_config_mode():
         logger.error(f"Cannot restore the mode of {HAPROXY_CONFIG_PATH}: {e}")
 
 
+# Backends the other templates define.
+FIXED_BACKEND_NAMES = ('default-backend', 'letsencrypt-backend', 'coraza-spoa-backend',
+                       'edge-panel-app', 'wp_bruteforce', 'xmlrpc_bruteforce')
+
+
 def backend_template_file(template_override):
     return ('hap_backend' if template_override is None else template_override) + '.tpl'
 
@@ -4058,14 +4093,8 @@ def render_backend(name, template_override, ssl_enabled, servers):
     if not servers:
         raise ValueError('no servers')
     check_template_override(template_override)
-    name = _clean(name, _BACKEND_NAME_RE, 'backend name')
-    servers = [{**server,
-                'server_name': _clean(server.get('server_name'), _SERVER_NAME_RE, 'server name'),
-                'server_address': _clean(server.get('server_address'), _SERVER_ADDRESS_RE,
-                                         'server address'),
-                'server_port': clean_server_port(server.get('server_port')),
-                'server_options': clean_server_options(server.get('server_options'))}
-               for server in servers]
+    name = clean_backend_name(name)
+    servers = [clean_server(server) for server in servers]
     context = {'name': name, 'servers': servers}
     if template_override is None:
         context['ssl_enabled'] = ssl_enabled
@@ -4238,6 +4267,20 @@ def generate_config():
         exact_domains = [d for d in domains if not d.get('is_wildcard')]
         wildcard_domains = [d for d in domains if d.get('is_wildcard')]
 
+        # HAProxy rejects a second backend of the same name, and a second rule
+        # for a routed name never matches. Rows stored as they are used go
+        # first, so an untrimmed copy cannot displace one.
+        backend_names = set(FIXED_BACKEND_NAMES)
+        routed_keys = set()
+
+        def routed_key(domain):
+            name = str(domain['domain']).strip().lower()
+            wild = bool(domain.get('is_wildcard'))
+            return (wild, name.removeprefix('*.') if wild else name)
+
+        for group in (exact_domains, wildcard_domains):
+            group.sort(key=lambda d: d['domain'] != str(d['domain']).strip())
+
         # Helper to generate backend config for a domain
         def generate_backend_for_domain(domain):
             try:
@@ -4249,9 +4292,15 @@ def generate_config():
                 clean_domain(domain['domain'])
                 if domain['template_override'] is not None:
                     logger.info(f"Template Override is set to: {domain['template_override']}")
-                config_backends.append(render_backend(
+                block = render_backend(
                     domain['backend_name'], domain['template_override'],
-                    domain['ssl_enabled'], servers))
+                    domain['ssl_enabled'], servers)
+                emitted = re.findall(r'(?m)^[ \t]*(?:backend|listen)[ \t]+(\S+)', block)
+                repeated = sorted(backend_names.intersection(emitted))
+                if repeated:
+                    raise ValueError(f'backend already defined: {", ".join(repeated)}')
+                backend_names.update(emitted)
+                config_backends.append(block)
                 logger.info(f"Added backend block for: {domain['backend_name']}")
                 return True
             except Exception as e:
@@ -4270,6 +4319,10 @@ def generate_config():
                 logger.info(f"Skipping domain {domain['domain']} - no proxy backend (cert/management-only)")
                 continue
 
+            if routed_key(domain) in routed_keys:
+                logger.warning(f"Skipping duplicate of an already routed domain: {domain['domain']!r}")
+                continue
+
             if not generate_backend_for_domain(domain):
                 unbuilt_hosts.append(domain['domain'])
                 continue
@@ -4281,6 +4334,7 @@ def generate_config():
                 )
                 config_acls.append(domain_acl)
                 routed_hosts.append(domain['domain'].strip())
+                routed_keys.add(routed_key(domain))
                 logger.info(f"Added ACL for domain: {domain['domain']}")
             except Exception as e:
                 logger.error(f"Error generating domain ACL for {domain['domain']}: {e}")
@@ -4291,6 +4345,10 @@ def generate_config():
             if not domain['backend_name']:
                 # See note above — INFO, not WARNING; expected for cert/management-only domains.
                 logger.info(f"Skipping wildcard domain {domain['domain']} - no proxy backend (cert/management-only)")
+                continue
+
+            if routed_key(domain) in routed_keys:
+                logger.warning(f"Skipping duplicate of an already routed wildcard: {domain['domain']!r}")
                 continue
 
             if not generate_backend_for_domain(domain):
@@ -4310,6 +4368,7 @@ def generate_config():
                 )
                 config_acls.append(domain_acl)
                 routed_wildcards.append('.' + base_domain)
+                routed_keys.add(routed_key(domain))
                 logger.info(f"Added wildcard ACL for domain: {domain['domain']}")
             except Exception as e:
                 logger.error(f"Error generating wildcard ACL for {domain['domain']}: {e}")

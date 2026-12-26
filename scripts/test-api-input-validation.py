@@ -98,7 +98,8 @@ class Domains(Case):
     def test_refused_values_leave_nothing_behind(self):
         bad = [{'server': {'options': o}} for o in BAD_OPTIONS]
         bad += [{'server': {key: value}} for key, values in (
-            ('name', (BAD_TEXT, 'a b', 'a#', '', None)),
+            ('name', (BAD_TEXT, 'a b', 'a#', '', None, 'a*b', 'a@b', 'a+b', 'a/b', 'a,b',
+                      'a=b', '\u00e9')),
             ('address', (BAD_TEXT, 'a b', '10.0.0.1 check', '', None)),
             ('port', (BAD_TEXT, '80 check', -1, 65536, 1.5, True, None)),
         ) for value in values]
@@ -151,6 +152,43 @@ class Domains(Case):
         for i in range(100, 100 + len(bad)):
             self.assertNotIn(f'backend bad{i}-backend', cfg)
             self.assertNotIn(f'use_backend bad{i}-', cfg)
+
+    def test_cleaned_values_are_stored(self):
+        for _ in range(2):
+            reply = self.post_domain(domain=' site.example.test\n', backend_name='site\t',
+                                     server={'name': ' web1 ', 'address': '10.0.0.1\n',
+                                             'port': '80', 'options': ' check '})
+            self.assertEqual(reply.status_code, 200)
+        self.assertEqual(self.rows('SELECT domain FROM domains'), [('site.example.test',)])
+        self.assertEqual(self.rows('SELECT name FROM backends'), [('site',)])
+        self.assertEqual(self.rows('SELECT server_name, server_address, server_port, '
+                                   'server_options FROM backend_servers'),
+                         [('web1', '10.0.0.1', 80, 'check')])
+        reply = self.client.delete('/api/domain', json={'domain': 'site.example.test\n'})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(self.rows('SELECT * FROM domains'), [])
+
+    def test_stored_duplicates_are_rendered_once(self):
+        stored = (('dup.example.test ', 'other'), ('dup.example.test', 'first'),
+                  ('two.example.test', 'first '), ('three.example.test', 'first-sse'),
+                  ('four.example.test', 'default'), ('DUP.example.test', 'upper'))
+        with sqlite3.connect(hm.DB_FILE) as conn:
+            for i, (domain, backend) in enumerate(stored, 1):
+                conn.execute('INSERT INTO domains (id, domain) VALUES (?, ?)', (i, domain))
+                conn.execute('INSERT INTO backends (id, name, domain_id) VALUES (?, ?, ?)',
+                             (i, backend, i))
+                conn.execute('INSERT INTO backend_servers (backend_id, server_name, server_address, '
+                             "server_port) VALUES (?, 'web1', '10.0.0.1', 80)", (i,))
+        with self.assertLogs(hm.logger, 'WARNING') as logs:
+            self.assertEqual(self.client.get('/api/regenerate').status_code, 200)
+        cfg = self.read(hm.HAPROXY_CONFIG_PATH)
+        names = [line.split()[1] for line in cfg.splitlines() if line.startswith('backend ')]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn('first-backend', names)
+        for skipped in ('other', 'upper', 'first-sse-sse'):
+            self.assertNotIn(f'{skipped}-backend', names)
+        self.assertEqual(cfg.count('hdr(host) -i dup.example.test\n'), 1)
+        self.assertTrue(any('duplicate' in line for line in logs.output))
 
     def test_certificate_endpoints(self):
         for domain in (BAD_TEXT, 'a.example.test\n', '../x', 'a b'):
