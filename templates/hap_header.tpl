@@ -231,7 +231,19 @@ defaults
     # +50% jitter; ~50s typical); a recovered one is back UP in about the
     # same (downinter <= 45s, then one more at fastinter). Servers without `check` are unaffected.
     # The Coraza SPOA server sets its own fast timing (hap_coraza_spoa_backend.tpl).
-    default-server          inter 30s fastinter 10s downinter 30s rise 2 fall 3
+    default-server          inter 30s fastinter 10s downinter 30s rise 2 fall 3 no-sni-auto no-check-sni-auto
+
+    # --- Keep 3.2 behaviour where 3.3/3.4 changed a default -----------------
+    # abortonclose became the default for HTTP backends and TLS listeners.
+    # With it, a client that sends its request and closes (or half-closes) at
+    # once interrupts the SPOE call to Coraza: the WAF fails open and the
+    # request is STILL sent to the backend (measured on 3.4.11: an enforced
+    # payload reached the server uninspected). Do not remove this line.
+    no option abortonclose
+    # 3.3 made `random` the default balance algorithm.
+    balance roundrobin
+    # (3.3 also sends the request's Host as SNI to `ssl` servers and in health
+    # checks; `no-sni-auto no-check-sni-auto` on default-server above stops it.)
     timeout tarpit          10s  # Tarpit delay for low-level scanners (before silent-drop)
     maxconn                 3000
 

@@ -416,6 +416,17 @@ def _threat_scores(table_body):
     return [text for _, text in rows[:10]]
 
 
+def _delete_duplicates(ctx, map_file, key):
+    """HAProxy 3.3+ deletes one entry per `del map`: repeat until not found."""
+    for _ in range(100):
+        try:
+            ctx.cli('del map %s %s' % (map_file, key), expect_empty=True)
+        except hcc.HaproxyCliError as e:
+            if any(b.startswith('Key not found') for b in e.responses):
+                return
+            raise
+
+
 def cmd_blocked_ips(ctx, args):
     map_file = os.environ.get('HAPROXY_BLOCKED_IPS_MAP') or DEFAULT_MAP_FILE
     sub = args[0] if args else ''
@@ -475,6 +486,7 @@ def cmd_blocked_ips(ctx, args):
                 # Plain canonical case: the old script's behaviour.
                 try:
                     raw_write(ctx.cli('del map %s %s' % (map_file, ip), expect_empty=True))
+                    _delete_duplicates(ctx, map_file, ip)
                 except hcc.HaproxyCliError as e:
                     # "Key not found." = the runtime map already lacks it: the
                     # requested end state. Printed as the old script did (on a
@@ -493,6 +505,7 @@ def cmd_blocked_ips(ctx, args):
             for key in keys:
                 try:
                     ctx.cli('del map %s %s' % (map_file, key), expect_empty=True)
+                    _delete_duplicates(ctx, map_file, key)
                     removed.append(key)
                 except hcc.HaproxyCliError as e:
                     if any(b.startswith('Key not found') for b in e.responses):

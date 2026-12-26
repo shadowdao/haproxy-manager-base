@@ -32,7 +32,7 @@ MODULE_DIR = os.path.abspath(
 sys.path.insert(0, MODULE_DIR)
 import haproxy_manager as hm  # noqa: E402
 
-WANT = 'default-server inter 30s fastinter 10s downinter 30s rise 2 fall 3'
+WANT = 'default-server inter 30s fastinter 10s downinter 30s rise 2 fall 3 no-sni-auto no-check-sni-auto'
 
 
 def header(**kw):

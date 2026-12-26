@@ -192,6 +192,26 @@ class CommandsAreWellFormed(unittest.TestCase):
             self.assertTrue(haproxy_manager.remove_ip_from_runtime_map(IP))
         self.assertEqual(fake.sent[0], '@1 del map %s %s' % (MAP, IP))
 
+    def test_del_is_repeated_until_the_key_is_gone(self):
+        """3.3+ deletes ONE duplicate per `del map`."""
+        left = [3]
+
+        def send(command, socket_path, timeout):
+            if 'get map' in command:
+                return GET_NOT_FOUND if not left[0] else GET_FOUND
+            self.assertEqual(command, '@1 del map %s %s' % (MAP, IP))
+            if not left[0]:
+                return KEY_NOT_FOUND
+            left[0] -= 1
+            return MUTATION_OK
+
+        real, haproxy_manager._cli_send = haproxy_manager._cli_send, send
+        try:
+            self.assertTrue(haproxy_manager.remove_ip_from_runtime_map(IP))
+        finally:
+            haproxy_manager._cli_send = real
+        self.assertEqual(left, [0])
+
     def test_every_command_is_tried_on_the_worker_first(self):
         """`/tmp/haproxy-cli` is the MASTER socket; bare map commands 404."""
         for run in (lambda: haproxy_manager.add_ip_to_runtime_map(IP),

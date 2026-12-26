@@ -5409,6 +5409,9 @@ def add_ip_to_runtime_map(ip_address, verify=True, stop_on_timeout=False):
         return False
 
 
+MAP_DUPLICATE_LIMIT = 100
+
+
 def remove_ip_from_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     """Remove IP from the running HAProxy's blocked map without a reload.
 
@@ -5419,15 +5422,20 @@ def remove_ip_from_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     """
     try:
         ip_address = clean_ip_or_cidr(ip_address)
-        try:
-            haproxy_cli('del map %s %s' % (BLOCKED_IPS_MAP_PATH, ip_address),
-                        worker=True, expect_empty=True)
-        except HaproxyCliError as e:
-            if not any(body.startswith('Key not found') for body in e.responses):
-                raise
-            logger.info(
-                "Runtime map had no entry for %s to remove (`Key not found.`); "
-                "the file and the runtime map had drifted", ip_address)
+        # HAProxy 3.3+ deletes ONE entry per `del map`, and `add map` keeps
+        # duplicates: repeat until the key is gone (bounded).
+        for attempt in range(MAP_DUPLICATE_LIMIT):
+            try:
+                haproxy_cli('del map %s %s' % (BLOCKED_IPS_MAP_PATH, ip_address),
+                            worker=True, expect_empty=True)
+            except HaproxyCliError as e:
+                if not any(body.startswith('Key not found') for body in e.responses):
+                    raise
+                if attempt == 0:
+                    logger.info(
+                        "Runtime map had no entry for %s to remove (`Key not found.`); "
+                        "the file and the runtime map had drifted", ip_address)
+                break
         if verify:
             found, _ = runtime_map_lookup(BLOCKED_IPS_MAP_PATH, ip_address)
             if found:
