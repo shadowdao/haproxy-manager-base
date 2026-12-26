@@ -167,6 +167,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-is-local-acl.py \
  && python3 /haproxy/scripts/test-default-splash.py \
  && python3 /haproxy/scripts/test-nbthread-knob.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-panel-app-route.py \
  && python3 /haproxy/scripts/test-http3-toggle.py \
  && python3 /haproxy/scripts/test-custom-templates.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-unbuilt-backends.py \

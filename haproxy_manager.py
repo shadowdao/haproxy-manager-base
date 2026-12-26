@@ -1414,7 +1414,8 @@ def health_check():
 # must not rely on 2026.10.3 behaviour against an older image, whose CN-only
 # quarantine + `certbot delete` would act on the larger bundles).
 EDGE_CAPABILITIES = ['bundle_renewed_flag', 'san_overlap_retirement',
-                     'unreachable_names', 'retired_lineage_tree']
+                     'unreachable_names', 'retired_lineage_tree',
+                     'panel-app-route']
 
 
 def _image_version():
@@ -3794,6 +3795,71 @@ def xmlrpc_limit_settings(path='/etc/haproxy/xmlrpc_limit.conf',
     return limit, window, exempt
 
 
+# Opt-in "panel app route": web-hosted AI apps only reach 443, so a fixed set
+# of MCP/OAuth paths for ONE host is forwarded to the control panel on :8443.
+# The file is written by the panel; absent or unusable = nothing is rendered.
+PANEL_APP_ROUTE_PATH = '/etc/haproxy/panel-app-route.json'
+PANEL_APP_ROUTE_OWNER = 0
+# Requests per 60s per client address on those paths. Web apps of many
+# customers arrive from a few provider addresses, so it is generous.
+PANEL_APP_RATE_LIMIT = 3000
+
+
+def panel_app_route(path=None, owner_uid=None):
+    """Validated {'host', 'upstream', 'secret'} or None.
+
+    Everything returned is rendered into haproxy.cfg, so each value is held to
+    a strict shape. Log messages never carry file content (it has a secret).
+    """
+    path = path or PANEL_APP_ROUTE_PATH
+    owner_uid = PANEL_APP_ROUTE_OWNER if owner_uid is None else owner_uid
+
+    def reject(why):
+        logger.error(f"Ignoring {path}: {why}")
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return reject(e.strerror)
+    try:
+        with os.fdopen(fd, 'rb') as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return reject('not a regular file')
+            if info.st_uid != owner_uid or info.st_mode & 0o077:
+                return reject(f'must be owned by uid {owner_uid} with mode 0600')
+            raw = fh.read(4097)
+        if len(raw) > 4096:
+            return reject('too large')
+        data = json.loads(raw)
+    except OSError as e:
+        return reject(e.strerror)
+    except (ValueError, RecursionError):
+        return reject('not valid JSON')
+    if not isinstance(data, dict) or set(data) != {'version', 'host', 'upstream', 'secret'}:
+        return reject('expected exactly version, host, upstream, secret')
+    if type(data['version']) is not int or data['version'] != 1:
+        return reject('unsupported version')
+    host, upstream, secret = data['host'], data['upstream'], data['secret']
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    if not (isinstance(host, str) and host.isascii() and len(host) <= 253
+            and re.fullmatch(rf'(?:{label}\.)+(?=[a-z]){label}', host.lower())):
+        return reject('host is not a fully qualified domain name')
+    match = isinstance(upstream, str) and re.fullmatch(r'([0-9.]+):8443', upstream)
+    try:
+        address = ipaddress.IPv4Address(match.group(1)) if match else None
+    except ValueError:
+        address = None
+    if (address is None or not address.is_private or address.is_unspecified
+            or address.is_link_local or address.is_multicast or address.is_reserved):
+        return reject('upstream must be <private IPv4>:8443')
+    if not (isinstance(secret, str) and re.fullmatch(r'[0-9a-f]{64}', secret)):
+        return reject('secret must be 64 lowercase hex characters')
+    return {'host': host.lower(), 'upstream': upstream, 'secret': secret}
+
+
 def backend_template_file(template_override):
     return ('hap_backend' if template_override is None else template_override) + '.tpl'
 
@@ -4058,6 +4124,14 @@ def generate_config():
         if unbuilt_exact or unbuilt_suffixes:
             config_acls.insert(0, "    use_backend default-backend if unbuilt_host\n")
 
+        # A real site on that name wins over the panel app route.
+        panel_app = panel_app_route()
+        if panel_app and panel_app['host'] in {
+                h.strip().lower() for h in routed_hosts + unbuilt_hosts}:
+            logger.error(f"Panel app route NOT rendered: {panel_app['host']} is a "
+                         "routed site on this edge")
+            panel_app = None
+
         # Add Listener Block
         listener_block = template_env.get_template('hap_listener.tpl').render(
             crt_path = SSL_CERTS_DIR,
@@ -4071,6 +4145,8 @@ def generate_config():
             xmlrpc_exempt = xmlrpc_exempt,
             unbuilt_exact = unbuilt_exact,
             unbuilt_suffixes = unbuilt_suffixes,
+            panel_app = panel_app,
+            panel_app_rate_limit = PANEL_APP_RATE_LIMIT,
         )
         config_parts.insert(1, listener_block)
 
@@ -4101,6 +4177,9 @@ backend default-backend
     option http-server-close
     server default-page 127.0.0.1:8080'''
             config_parts.append(fallback_backend)
+        if panel_app:
+            config_parts.append(template_env.get_template(
+                'hap_panel_app_backend.tpl').render(panel_app=panel_app) + '\n')
         # Add Backends
         config_parts.append('\n' .join(config_backends) + '\n')
 
@@ -4143,7 +4222,14 @@ backend default-backend
         # Write new configuration to file (atomically - a truncated haproxy.cfg
         # is as fatal as an invalid one). The rollback point was taken above,
         # before this write.
+        # With the panel app route the config holds its secret: root only. The
+        # atomic writer keeps the mode of the file it replaces, and the backup
+        # copies keep it too.
+        if panel_app and os.path.exists(HAPROXY_CONFIG_PATH):
+            os.chmod(HAPROXY_CONFIG_PATH, 0o600)
         write_config_atomically(HAPROXY_CONFIG_PATH, config_content)
+        if panel_app:
+            os.chmod(HAPROXY_CONFIG_PATH, 0o600)
 
         # Use safe reload with validation and rollback
         success, message = reload_haproxy_safely(backup_status=backup_status)

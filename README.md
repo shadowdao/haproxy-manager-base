@@ -570,6 +570,35 @@ IP (so it works behind a trusted proxy). It is not refreshed automatically:
 if you list a third party's ranges (for example Jetpack's), update them
 yourself. Removing a file and regenerating restores the default.
 
+## Panel app route (opt-in, control-panel hosts)
+
+Off unless `/etc/haproxy/panel-app-route.json` exists (owned by root, mode 0600;
+the control panel writes it). Without it the generated config does not change.
+
+```json
+{"version":1,"host":"panel.example.net","upstream":"172.18.0.1:8443","secret":"<64 hex>"}
+```
+
+For that exact host (case and port ignored), then `GET /api/regenerate`:
+
+| Request | Answer |
+|---|---|
+| HTTPS `/mcp`, `/.well-known/oauth-protected-resource[/mcp]`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token`, `/oauth/revoke` | proxied to `upstream` over TLS; the certificate must verify for `host` (system CA store) |
+| HTTPS `GET /oauth/authorize`, `/oauth/code` | 302 to `https://<host>:8443`, same path and query |
+| the same requests over plain HTTP | 404 |
+| anything else | unchanged |
+
+- The panel receives `X-WHP-Edge-Auth: <secret>` and `X-WHP-Edge-Client-IP`: the TCP
+  source, or `CF-Connecting-IP` from a Cloudflare peer. `Cookie`, `X-WHP-*`,
+  `X-Forwarded-*`, `Forwarded` and `X-Real-IP` sent by the client are removed.
+- Never sent to the WAF, and a wildcard site covering `host` does not get them.
+- Blocked addresses and suspended hosts still get their usual page.
+- Not counted by the global per-address limits; own limit of 3000 requests per
+  60 s per client address (429).
+- Not rendered if `host` is a routed site, or if the file is invalid (logged).
+- While rendered, `haproxy.cfg` is mode 0600 (it contains the secret).
+- `GET /api/capabilities` lists `panel-app-route`.
+
 ## Default Splash (unrouted hosts)
 
 Since 2026.11.1 (404-everywhere + robots since 2026.11.2), any request whose Host is **not routed to a site** -- the
