@@ -264,6 +264,13 @@ frontend web
     acl panel_app_req var(txn.panel_app) -m found
     http-request set-var(txn.panel_client) src if panel_app_req
     http-request set-var(txn.panel_client) req.hdr_ip(CF-Connecting-IP) if panel_app_req panel_app_cf { req.hdr_cnt(CF-Connecting-IP) eq 1 } { req.hdr_ip(CF-Connecting-IP) -m found }
+    # Limits are kept per IPv4 address / IPv6 /64.
+    http-request set-var(txn.panel_key) var(txn.panel_client),ipmask(32,64) if panel_app_req
+    # The panel's name without the port, for the suspended-host ACL below.
+    http-request set-var(txn.panel_name) str({{ panel_app.host }}) if panel_app_req
+    # The approval pages' query strings (state, codes) stay out of the access
+    # log: no line for these. Set this early so a later deny is covered too.
+    http-request set-log-level silent if panel_app_req panel_app_browser { query -m found }
 {%- endif %}
 
     # --- Connection & rate tracking ---
@@ -754,6 +761,9 @@ frontend web
     # the ACL simply doesn't match. Sits after IP-blocking so 429/403
     # still trigger first.
     acl is_suspended_domain hdr(host),lower -f /etc/haproxy/suspended_domains.list
+{%- if panel_app %}
+    acl is_suspended_domain var(txn.panel_name) -m str -f /etc/haproxy/suspended_domains.list
+{%- endif %}
     http-request set-path /suspended if is_suspended_domain
     use_backend default-backend if is_suspended_domain
 {%- endif %}
@@ -772,14 +782,34 @@ frontend web
     # BEFORE the splash, the WAF and every site's routing ACL: these requests
     # carry tokens and codes, so they are never sent to the WAF (its audit log)
     # or to a customer wildcard covering the name. `allow` ends the frontend's
-    # request rules. Blocked and suspended addresses/hosts keep precedence:
-    # their use_backend above comes first.
+    # request rules, so everything that must still apply to these requests
+    # stands ABOVE the first one: the route's own limits (blocked and
+    # suspended included) and the multipart refusal.
+    http-request track-sc1 var(txn.panel_key) table edge-panel-app if panel_app_req
+    http-request deny deny_status 429 if panel_app_req { sc_http_req_rate(1) gt {{ panel_app_rate_limit }} } !is_local !is_trusted_ip
+    http-request deny deny_status 429 if panel_app_req { sc_conn_cur(1) gt {{ panel_app_conn_limit }} } !is_local !is_trusted_ip
+    # No endpoint here takes multipart, so all of it is refused (this includes
+    # the multipart-without-Content-Length patch further down, which `allow`
+    # would skip). req.fhdr in an ACL matches any Content-Type line.
+    http-request deny deny_status 400 hdr x-whp-edge-block "multipart-not-accepted" if panel_app_req { req.fhdr(content-type) -m sub -i multipart/ }
+    # The whole body is here before the panel is contacted, so a stalled
+    # upload never takes one of its connections: wait (408 after the timeout;
+    # the stream counts against the concurrency limit meanwhile) and refuse
+    # what does not fit one buffer. With a Content-Length, complete means
+    # exactly that much is buffered. Without one, wait-for-body returns only
+    # at the end of the body or with a full buffer, so anything well below a
+    # buffer is complete (same reasoning as the WAF body stamp below).
+    http-request deny deny_status 413 if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body }} }
+    http-request wait-for-body time {{ panel_app_body_timeout }} if panel_app_req !panel_app_browser
+    http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser { req.hdr_cnt(content-length) eq 1 }
+    http-request deny deny_status 413 if panel_app_req { var(txn.panel_body) -m found } !{ req.body_len,sub(txn.panel_body) eq 0 }
+    http-request set-var(txn.panel_hdrs) req.hdrs,length if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } { req.body_len gt 0 }
+    http-request deny deny_status 413 if panel_app_req { var(txn.panel_hdrs) -m found } !{ req.body_len,add(txn.panel_hdrs) lt {{ panel_app_max_body + 512 }} }
+    # Blocked and suspended keep precedence: their use_backend above comes first.
     http-request allow if panel_app_req is_blocked_ip
 {%- if suspension_enabled %}
     http-request allow if panel_app_req is_suspended_domain
 {%- endif %}
-    http-request track-sc1 var(txn.panel_client) table edge-panel-app if panel_app_req
-    http-request deny deny_status 429 if panel_app_req { sc_http_req_rate(1) gt {{ panel_app_rate_limit }} } !is_local !is_trusted_ip
     http-request return status 404 content-type "text/html; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/default-splash.html if panel_app_req !{ ssl_fc }
     # Approval happens on the panel itself: send the browser there.
     http-request redirect code 302 location https://{{ panel_app.host }}:8443%[pathq] if panel_app_req panel_app_browser

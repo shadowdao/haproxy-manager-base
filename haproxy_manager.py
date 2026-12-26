@@ -3803,6 +3803,19 @@ PANEL_APP_ROUTE_OWNER = 0
 # Requests per 60s per client address on those paths. Web apps of many
 # customers arrive from a few provider addresses, so it is generous.
 PANEL_APP_RATE_LIMIT = 3000
+# Concurrency. Every route request reaches the panel from the edge's ONE
+# address, and the panel allows 64 connections per address (WHP
+# pipeline.ConnPerIP, of 2048 in total). So the total stays under 64, and one
+# client (IPv4 address / IPv6 /64) far under the total.
+PANEL_APP_CONN_LIMIT = 16
+PANEL_APP_SERVER_MAXCONN = 56
+PANEL_APP_SERVER_MAXQUEUE = 64
+# A request body is buffered WHOLE at the edge before the panel is contacted,
+# so a stalled upload holds no panel connection. It must therefore fit one
+# HAProxy buffer (16 KB, headers included; a global setting), and arrive
+# within the timeout. MCP and OAuth requests are far smaller than this.
+PANEL_APP_MAX_BODY = 12288
+PANEL_APP_BODY_TIMEOUT = '10s'
 
 
 def panel_app_route(path=None, owner_uid=None):
@@ -3824,10 +3837,12 @@ def panel_app_route(path=None, owner_uid=None):
     except OSError as e:
         return reject(e.strerror)
     try:
+        # Checked before fdopen(), which raises on a directory without closing.
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return reject('not a regular file')
         with os.fdopen(fd, 'rb') as fh:
-            info = os.fstat(fh.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return reject('not a regular file')
             if info.st_uid != owner_uid or info.st_mode & 0o077:
                 return reject(f'must be owned by uid {owner_uid} with mode 0600')
             raw = fh.read(4097)
@@ -3853,7 +3868,8 @@ def panel_app_route(path=None, owner_uid=None):
     except ValueError:
         address = None
     if (address is None or not address.is_private or address.is_unspecified
-            or address.is_link_local or address.is_multicast or address.is_reserved):
+            or address.is_link_local or address.is_multicast or address.is_reserved
+            or address in ipaddress.IPv4Network('0.0.0.0/8')):
         return reject('upstream must be <private IPv4>:8443')
     if not (isinstance(secret, str) and re.fullmatch(r'[0-9a-f]{64}', secret)):
         return reject('secret must be 64 lowercase hex characters')
@@ -4147,6 +4163,9 @@ def generate_config():
             unbuilt_suffixes = unbuilt_suffixes,
             panel_app = panel_app,
             panel_app_rate_limit = PANEL_APP_RATE_LIMIT,
+            panel_app_conn_limit = PANEL_APP_CONN_LIMIT,
+            panel_app_max_body = PANEL_APP_MAX_BODY,
+            panel_app_body_timeout = PANEL_APP_BODY_TIMEOUT,
         )
         config_parts.insert(1, listener_block)
 
@@ -4179,7 +4198,10 @@ backend default-backend
             config_parts.append(fallback_backend)
         if panel_app:
             config_parts.append(template_env.get_template(
-                'hap_panel_app_backend.tpl').render(panel_app=panel_app) + '\n')
+                'hap_panel_app_backend.tpl').render(
+                    panel_app=panel_app,
+                    maxconn=PANEL_APP_SERVER_MAXCONN,
+                    maxqueue=PANEL_APP_SERVER_MAXQUEUE) + '\n')
         # Add Backends
         config_parts.append('\n' .join(config_backends) + '\n')
 

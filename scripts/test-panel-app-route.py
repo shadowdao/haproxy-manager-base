@@ -112,11 +112,18 @@ class Settings(unittest.TestCase):
             '', '192.0.2.1', '192.0.2.1:443', 'panel.example.net:8443',
             '[2001:db8::1]:8443', '0.0.0.0:8443', '224.0.0.1:8443', '8.8.8.8:8443',
             '169.254.1.1:8443', '255.255.255.255:8443', '192.0.2.1:8443 check',
-            '192.0.2.01:8443', 8443)]
+            '192.0.2.01:8443', '0.0.0.1:8443', '0.255.0.1:8443', 8443)]
         bad += [doc(secret=s) for s in (
             '', 'ab' * 31, 'ab' * 33, 'AB' * 32, 'zz' * 32, SECRET + '\n', None)]
         for content in bad:
             self.assertIsNone(self.read(content), repr(content)[:80])
+
+    def test_directory_does_not_leak_a_descriptor(self):
+        os.mkdir(self.path)
+        before = len(os.listdir('/proc/self/fd'))
+        for _ in range(5):
+            self.assertIsNone(hm.panel_app_route(self.path, owner_uid=UID))
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
 
     def test_secret_never_logged(self):
         with self.assertLogs(hm.logger, level='ERROR') as cm:
@@ -260,16 +267,25 @@ def serve(handler_cls, port=0, context=None):
     return server
 
 
-def recorder(seen, name):
+def recorder(seen, name, held=None, release=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 10
 
         def _any(self):
+            if held is not None and self.headers.get('x-hold'):
+                held.append(self.path)
+                release.wait(20)
+                self.close_connection = True
+                return
             length = int(self.headers.get('content-length') or 0)
             seen.append({'method': self.command, 'path': self.path,
                          'headers': self.headers, 'body': self.rfile.read(length)})
             body = name.encode()
             self.send_response(401 if self.path == '/mcp' else 200)
+            # Like the panel: the turn-on probe is answered only with the proof.
+            if self.headers.get('x-whp-route-probe'):
+                self.send_header('X-WHP-Route-Proof',
+                                 'proof-of-' + self.headers['x-whp-route-probe'])
             self.send_header('content-length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -278,6 +294,74 @@ def recorder(seen, name):
         def log_message(self, *a):
             pass
     return Handler
+
+
+class H2:
+    """Just enough HTTP/2 to open many streams on ONE connection and stall
+    their request bodies, which no stock client will do."""
+
+    def __init__(self, port, cafile, source):
+        ctx = ssl.create_default_context(cafile=cafile)
+        ctx.check_hostname = False
+        ctx.set_alpn_protocols(['h2'])
+        raw = socket.create_connection(('127.0.0.1', port), 8, source_address=(source, 0))
+        self.sock = ctx.wrap_socket(raw, server_hostname=HOST)
+        self.window, self.buf, self.status = 65535, b'', {}
+        self.sock.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n')
+        self.frame(4, 0, 0)
+
+    def frame(self, kind, flags, stream, payload=b''):
+        self.sock.sendall(len(payload).to_bytes(3, 'big') + bytes([kind, flags])
+                          + stream.to_bytes(4, 'big') + payload)
+
+    def stall(self, stream, path, sent, length=None):
+        """POST with `sent` bytes of body and never an end of stream."""
+        fields = [(':method', 'POST'), (':scheme', 'https'), (':path', path),
+                  (':authority', HOST), ('x-hold', '1')]
+        if length is not None:
+            fields.append(('content-length', str(length)))
+        block = b''.join(bytes([0, len(n)]) + n.encode() + bytes([len(v)]) + v.encode()
+                         for n, v in fields)
+        self.frame(1, 4, stream, block)
+        deadline = time.time() + 2
+        while sent and stream not in self.status and time.time() < deadline:
+            size = min(sent, 4000, self.window)
+            if size:
+                self.frame(0, 0, stream, b'a' * size)
+                sent -= size
+                self.window -= size
+            self.pump(0 if size else 0.05)
+
+    def pump(self, wait):
+        self.sock.settimeout(wait or 0.001)
+        try:
+            data = self.sock.recv(65536)
+        except OSError:
+            return
+        self.buf += data
+        while len(self.buf) >= 9:
+            size = int.from_bytes(self.buf[:3], 'big')
+            if len(self.buf) < 9 + size:
+                return
+            kind, flags = self.buf[3], self.buf[4]
+            stream = int.from_bytes(self.buf[5:9], 'big')
+            payload, self.buf = self.buf[9:9 + size], self.buf[9 + size:]
+            if kind == 4 and not flags & 1:
+                self.frame(4, 1, 0)
+            elif kind == 8 and stream == 0:
+                self.window += int.from_bytes(payload, 'big')
+            elif kind == 1:
+                while payload[0] & 0xe0 == 0x20:  # table size update
+                    payload = payload[1:]
+                indexed = {0x88: 200, 0x8c: 400, 0x8d: 404, 0x8e: 500}
+                self.status[stream] = indexed.get(payload[0]) or int(
+                    payload[2:2 + payload[1]])
+
+    def wait(self, count, limit):
+        deadline = time.time() + limit
+        while len(self.status) < count and time.time() < deadline:
+            self.pump(0.1)
+        return sorted(self.status.values())
 
 
 def openssl(*args):
@@ -311,11 +395,13 @@ class Live(Rendered):
                     out.write(fh.read())
 
         self.seen, self.site_seen = [], []
+        self.held, self.release, self.socks = [], threading.Event(), []
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(p('srv.pem'), p('srv.key'))
         self.sni = []
         context.sni_callback = lambda sock, name, ctx: self.sni.append(name)
-        self.panel = serve(recorder(self.seen, 'PANEL'), 8443, context)
+        self.panel = serve(recorder(self.seen, 'PANEL', self.held, self.release),
+                           8443, context)
         self.site = serve(recorder(self.site_seen, 'SITE'))
         for server in (self.panel, self.site):
             self.addCleanup(server.server_close)
@@ -345,6 +431,10 @@ class Live(Rendered):
         self.add_domain('*.example.net', 'wild', port=self.site.server_port, wildcard=1)
 
     def stop(self):
+        for sock in getattr(self, 'socks', []):
+            sock.close()
+        if getattr(self, 'release', None):
+            self.release.set()
         if self.proc:
             self.proc.terminate()
             try:
@@ -380,7 +470,8 @@ class Live(Rendered):
         cfg = cfg.replace('0.0.0.0:443 ', '0.0.0.0:%d ' % self.https_port)
         cfg = cfg.replace('127.0.0.1:8404', '127.0.0.1:%d' % free_port())
         cfg = cfg.replace('/haproxy/errors', os.path.join(MODULE_DIR, 'errors'))
-        cfg = re.sub(r'(?m)^\s*(chroot|user|group|daemon|pidfile|stats-file|log )\b.*\n', '', cfg)
+        cfg = re.sub(r'(?m)^\s*(chroot|user|group|daemon|pidfile|stats-file)\b.*\n', '', cfg)
+        cfg = re.sub(r'(?m)^(\s*)log\s+/log\.sock .*$', r'\1log stdout format raw local2 info', cfg)
         cfg = re.sub(r'(?m)^\s*(option spop-check)\n', '', cfg)
         cfg = re.sub(r'(server coraza-spoa \S+).*', r'\1', cfg)
         # Test clients are on loopback, which is_local would exempt from every limit.
@@ -555,6 +646,274 @@ class Live(Rendered):
             self.assertNotEqual(status, 302)
             self.assertNotIn(body, ('PANEL', 'SITE'))
         self.assertEqual((self.seen, self.spoe_hits), ([], []))
+
+    def patch(self, **constants):
+        for name, value in constants.items():
+            self.addCleanup(setattr, hm, name, getattr(hm, name))
+            setattr(hm, name, value)
+
+    def hold(self, source, host=HOST, path='/oauth/register'):
+        """A complete request the panel takes its time over."""
+        ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+        ctx.check_hostname = False
+        raw = socket.create_connection(('127.0.0.1', self.https_port), 8,
+                                       source_address=(source, 0))
+        sock = ctx.wrap_socket(raw, server_hostname=HOST)
+        sock.sendall(('POST %s HTTP/1.1\r\nHost: %s\r\nX-Hold: 1\r\n'
+                      'Content-Length: 2\r\n\r\n{}' % (path, host)).encode())
+        self.socks.append(sock)
+        return sock
+
+    def answers(self, socks, want, limit=30):
+        """Status codes of held uploads once `want` of them were answered
+        (a sleep-free wait: the image build also runs this under emulation)."""
+        got, deadline = {}, time.time() + limit
+        while len(got) < want and time.time() < deadline:
+            for i, sock in enumerate(socks):
+                if i not in got:
+                    sock.settimeout(0.02)
+                    try:
+                        got[i] = int(sock.recv(64).split()[1])
+                    except (OSError, IndexError):
+                        pass
+        return sorted(got.values())
+
+    def wait_held(self, count):
+        deadline = time.time() + 20
+        while len(self.held) < count and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)  # and no more than that
+        self.assertEqual(len(self.held), count)
+
+    def test_concurrency_per_address(self):
+        self.start()
+        socks = [self.hold('127.0.0.2') for _ in range(40)]
+        self.assertEqual(self.answers(socks, 24), [429] * 24)
+        self.wait_held(16)
+        self.assertEqual(self.req('/mcp', source='127.0.0.6')[2], 'PANEL')
+
+    @unittest.skipUnless(shutil.which('curl'), 'no curl')
+    def test_concurrency_counts_http2_streams(self):
+        self.start()
+        url = 'https://%s:%d/mcp?n=[1-30]' % (HOST, self.https_port)
+        out = subprocess.run(
+            ['curl', '-s', '--http2', '-Z', '--parallel-max', '30',
+             '--max-time', '6', '--cacert', self.path('ca/ca.pem'), '--resolve',
+             '%s:%d:127.0.0.1' % (HOST, self.https_port), '-H', 'X-Hold: 1',
+             '-o', os.devnull, '-w', '%{http_version}:%{http_code}\\n', url],
+            capture_output=True, text=True, timeout=60).stdout.split()
+        self.assertEqual(out.count('2:429'), 14, out)
+        self.assertEqual(len(self.held), 16)
+
+    def test_total_cap_on_the_panel(self):
+        self.patch(PANEL_APP_SERVER_MAXCONN=3, PANEL_APP_SERVER_MAXQUEUE=2)
+        self.start()
+        socks = [self.hold('127.0.0.%d' % (10 + i)) for i in range(10)]
+        self.wait_held(3)
+        # Waiting ones give up after the queue timeout instead of piling up.
+        self.assertEqual(self.answers(socks, 7), [503] * 7)
+        self.assertEqual(len(self.held), 3)
+        self.assertEqual(self.req('/', host='site.example.com')[2], 'SITE')
+
+    def attack(self, sent, length, streams=90):
+        conn = H2(self.https_port, self.path('ca/ca.pem'), '127.0.0.2')
+        self.socks.append(conn.sock)
+        for i in range(streams):
+            conn.stall(2 * i + 1, '/oauth/register', sent, length)
+        return conn
+
+    def others_still_served(self):
+        self.assertEqual(self.req('/oauth/token', 'POST', body=b'a=1',
+                                  source='127.0.0.6')[2], 'PANEL')
+        self.assertEqual(self.held, [], 'a stalled upload reached the panel')
+
+    def test_stalled_uploads_on_one_http2_connection(self):
+        # Review 142: one client, one connection, many half-sent bodies.
+        # No WAF here, so nothing but the route itself holds them back.
+        self.patch(PANEL_APP_BODY_TIMEOUT='6s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=100, length=8000)
+        self.others_still_served()
+        self.assertEqual(conn.wait(90, 20), [408] * 16 + [429] * 74)
+        self.others_still_served()
+
+    def test_stalled_uploads_without_a_length(self):
+        self.patch(PANEL_APP_BODY_TIMEOUT='6s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=100, length=None)
+        self.others_still_served()
+        self.assertEqual(conn.wait(90, 20), [408] * 16 + [429] * 74)
+
+    def test_stalled_uploads_bigger_than_the_buffer(self):
+        # The review's exact shape (20 KB of 100 KB), with and without a length.
+        for length in (100000, None):
+            for waf in (False, True):
+                with self.subTest(length=length, waf=waf):
+                    self.stop()
+                    self.release.clear()
+                    self.socks = []
+                    env = {} if waf else {'HAPROXY_CORAZA_SPOE_BACKEND': ''}
+                    keep = os.environ['HAPROXY_CORAZA_SPOE_BACKEND']
+                    self.start(env=env)
+                    os.environ['HAPROXY_CORAZA_SPOE_BACKEND'] = keep
+                    conn = self.attack(sent=20000, length=length)
+                    self.others_still_served()
+                    answers = conn.wait(90, 20)
+                    self.assertEqual(len(answers), 90)
+                    self.assertLessEqual(set(answers), {413, 429})
+                    self.others_still_served()
+
+    def test_stalled_uploads_with_the_waf_on(self):
+        self.start()
+        conn = self.attack(sent=100, length=8000)
+        time.sleep(1)
+        conn.pump(0.1)
+        self.others_still_served()
+        self.assertEqual(self.spoe_hits, [])
+
+    def test_body_limit(self):
+        self.start()
+        post = lambda body, **kw: self.req('/mcp', 'POST', body=body, **kw)[0]  # noqa: E731
+        self.assertEqual(post(b'x' * 12288), 401)
+        self.assertEqual(self.seen[-1]['body'], b'x' * 12288)
+        self.assertEqual(post(b'x' * 12289), 413)
+        self.assertEqual(post(b'x' * 100000), 413)
+        # Bigger headers leave less room: refused, never streamed to the panel.
+        self.assertEqual(post(b'x' * 12000, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 413)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_slow_but_complete_body_is_forwarded_whole(self):
+        self.start()
+        sock = self.hold('127.0.0.2')  # a complete one first, for comparison
+        self.wait_held(1)
+        ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+        ctx.check_hostname = False
+        slow = ctx.wrap_socket(socket.create_connection(
+            ('127.0.0.1', self.https_port), 8), server_hostname=HOST)
+        self.socks += [slow]
+        slow.sendall(('POST /mcp HTTP/1.1\r\nHost: %s\r\nContent-Length: 10\r\n'
+                      '\r\nhello' % HOST).encode())
+        time.sleep(1)
+        self.assertEqual(self.seen, [])
+        slow.sendall(b'world')
+        self.assertEqual(self.answers([slow], 1), [401])
+        self.assertEqual(self.seen[-1]['body'], b'helloworld')
+
+    def test_shipped_caps(self):
+        # The panel allows 64 connections from the edge's one address (WHP
+        # pipeline.ConnPerIP): the total stays under it, one client far under.
+        self.assertLess(hm.PANEL_APP_SERVER_MAXCONN, 64)
+        self.assertLessEqual(hm.PANEL_APP_CONN_LIMIT * 3, hm.PANEL_APP_SERVER_MAXCONN)
+        write_route(hm.PANEL_APP_ROUTE_PATH, doc())
+        cfg = self.render()
+        self.assertIn('{ sc_conn_cur(1) gt 16 }', cfg)
+        self.assertRegex(cfg, r'server panel .* maxconn 56 maxqueue 64')
+        self.assertIn('timeout queue 5s', cfg.split('\nbackend edge-panel-app')[1])
+        self.assertIn('http-request wait-for-body time 10s ', cfg)
+
+    def test_ipv6_is_limited_per_64(self):
+        self.patch(PANEL_APP_RATE_LIMIT=5)
+        self.start(cloudflare=['127.0.0.4'])
+
+        def get(ip):
+            return self.req('/mcp', source='127.0.0.4',
+                            headers=[('CF-Connecting-IP', ip)])[0]
+        self.assertEqual([get('2001:db8:1:2::%x' % i) for i in range(1, 9)],
+                         [401] * 5 + [429] * 3)
+        self.assertEqual(get('2001:db8:1:3::1'), 401)
+        self.assertEqual(self.client_ip(), ['2001:db8:1:3::1'])
+        # IPv4 stays per address.
+        self.assertEqual([get('198.51.100.%d' % i) for i in range(1, 9)], [401] * 8)
+
+    def test_suspended_host_with_a_port(self):
+        self.start(env={'HAPROXY_SUSPENSION_ENABLED': '1'}, suspended=[HOST])
+        for host in (HOST + ':443', 'PANEL.Example.net:8443'):
+            for path in ('/mcp', '/oauth/authorize'):
+                status, _, body = self.req(path, host=host)
+                self.assertNotEqual(status, 302, host)
+                self.assertNotIn(body, ('PANEL', 'SITE'), host)
+        self.assertEqual((self.seen, self.spoe_hits), ([], []))
+
+    def test_multipart_is_refused(self):
+        self.start()
+        form = 'multipart/form-data; boundary=x'
+        cases = [[('Content-Type', form)], [('Content-Type', 'Multipart/Mixed; boundary=x')],
+                 [('Content-Type', 'application/json'), ('Content-Type', form)],
+                 [('Content-Type', form), ('Content-Type', 'application/json')]]
+        for path in ('/mcp', '/oauth/token', '/oauth/register'):
+            for headers in cases:
+                self.assertEqual(self.req(path, 'POST', body=b'--x--', headers=headers)[0],
+                                 400, (path, headers))
+        self.assertEqual((self.seen, self.spoe_hits), ([], []))
+        self.assertEqual(self.req('/mcp', 'POST', body=b'{}',
+                                  headers=[('Content-Type', 'application/json')])[2], 'PANEL')
+
+    def test_blocked_addresses_are_rate_limited(self):
+        self.patch(PANEL_APP_RATE_LIMIT=5)
+        self.start(blocked=['127.0.0.5'])
+        statuses = [self.req('/mcp', source='127.0.0.5')[0] for _ in range(8)]
+        self.assertEqual(statuses[5:], [429] * 3)
+        self.assertNotIn(429, statuses[:5])
+        self.assertEqual((self.seen, self.spoe_hits), ([], []))
+
+    def test_suspended_host_is_rate_limited(self):
+        self.patch(PANEL_APP_RATE_LIMIT=5)
+        self.start(env={'HAPROXY_SUSPENSION_ENABLED': '1'}, suspended=[HOST])
+        statuses = [self.req('/mcp')[0] for _ in range(8)]
+        self.assertEqual(statuses[5:], [429] * 3)
+        self.assertEqual((self.seen, self.spoe_hits), ([], []))
+
+    def logged(self):
+        time.sleep(0.5)
+        with open(self.path('haproxy.log')) as fh:
+            return fh.read()
+
+    def test_browser_queries_are_not_logged(self):
+        self.patch(PANEL_APP_RATE_LIMIT=8)
+        self.start(blocked=['127.0.0.5'])
+        for path in ('/oauth/authorize', '/oauth/code', '/oauth/%61uthorize'):
+            self.assertEqual(self.req(path + '?code=SECRETQ')[0], 302)
+        self.assertEqual(self.req('/oauth/code?code=SECRETQ', tls=False)[0], 404)
+        self.req('/oauth/code?code=SECRETQ', source='127.0.0.5')
+        self.assertEqual(self.req('/oauth/code?code=SECRETQ&rest_route=/batch/v1')[0], 403)
+        statuses = [self.req('/oauth/code?code=SECRETQ')[0] for _ in range(8)]
+        self.assertIn(429, statuses)
+        # Everything else is logged as before, query included.
+        self.req('/mcp?q=KEEP1', source='127.0.0.6')
+        self.req('/oauth/code?q=KEEP2', host='site.example.com')
+        self.req('/oauth/authorize?q=KEEP3', 'POST', body=b'', source='127.0.0.6')
+        self.req('/oauth/authorize', source='127.0.0.6')
+        log = self.logged()
+        self.assertNotIn('SECRETQ', log)
+        for line in ('GET /mcp?q=KEEP1 HTTP', 'GET /oauth/code?q=KEEP2 HTTP',
+                     'POST /oauth/authorize?q=KEEP3 HTTP', 'GET /oauth/authorize HTTP'):
+            self.assertIn(line, log)
+
+    def test_turn_on_probe_passes_both_ways(self):
+        # WHP panel (PR 926): nonce in on X-WHP-Route-Probe, proof back.
+        self.start()
+        status, headers, _ = self.req(
+            '/.well-known/oauth-protected-resource',
+            headers=[('X-WHP-Route-Probe', 'abc123'), ('X-WHP-Route-Proof', 'forged'),
+                     ('X_WHP_Route_Probe', 'forged'), ('X-WHP_Route-Probe', 'forged'),
+                     ('X_WHP-Route-Probe', 'forged'), ('X-WHP-Route-Probe-2', 'forged'),
+                     ('X-WHP-Route-Other', 'forged')])
+        self.assertEqual((status, headers['X-WHP-Route-Proof']), (200, 'proof-of-abc123'))
+        h = self.seen[-1]['headers']
+        self.assertEqual(h.get_all('X-WHP-Route-Probe'), ['abc123'])
+        self.assertEqual([n for n, v in h.items() if v == 'forged'], [])
+
+    def test_other_header_spellings_are_removed(self):
+        self.start()
+        names = ['X_WHP_Edge_Auth', 'x_whp-edge_client_ip', 'X-WHP_Edge-Auth', 'X_WHP_WAF_Body',
+                 'X_Forwarded_For', 'X-Forwarded_Proto', 'x_forwarded-host', 'X_Real_IP',
+                 'X-Real_IP', 'x_real-ip', 'CF_Connecting_IP', 'Cf-Connecting_Ip',
+                 'cf_connecting-ip']
+        self.req('/mcp', headers=[(n, 'forged') for n in names] + [('X-Keep_Me', '1')])
+        h = self.seen[-1]['headers']
+        self.assertEqual([n for n, v in h.items() if v == 'forged'], [])
+        self.assertEqual(h['X-Keep_Me'], '1')
+        self.assertEqual(h.get_all('X-WHP-Edge-Auth'), [SECRET])
 
     def test_impostor_certificate_gets_nothing(self):
         # The certificate is for HOST; a route for another name must not send

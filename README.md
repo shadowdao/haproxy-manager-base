@@ -592,9 +592,20 @@ For that exact host (case and port ignored), then `GET /api/regenerate`:
   source, or `CF-Connecting-IP` from a Cloudflare peer. `Cookie`, `X-WHP-*`,
   `X-Forwarded-*`, `Forwarded` and `X-Real-IP` sent by the client are removed.
 - Never sent to the WAF, and a wildcard site covering `host` does not get them.
-- Blocked addresses and suspended hosts still get their usual page.
-- Not counted by the global per-address limits; own limit of 3000 requests per
-  60 s per client address (429).
+- Blocked addresses and suspended hosts are not forwarded (usual page, or 429
+  over the limits below).
+- Not counted by the global per-address limits. Own limits per client (IPv4
+  address / IPv6 /64): 3000 requests per 60 s and 16 at a time (429).
+- At most 56 connections to the panel in total (64 more may wait 5 s, then
+  503): the panel allows 64 from the edge's one address.
+- `multipart/*` request bodies are refused (400).
+- The body is buffered whole before the panel is contacted: at most 12 KB (413;
+  less if the headers are unusually large) and within 10 s (408). A stalled
+  upload never reaches the panel.
+- `X-WHP-Route-Probe` is passed to the panel and its `X-WHP-Route-Proof` answer
+  back (the panel's turn-on check).
+- No access-log line for `/oauth/authorize` and `/oauth/code` requests that
+  carry a query string.
 - Not rendered if `host` is a routed site, or if the file is invalid (logged).
 - While rendered, `haproxy.cfg` is mode 0600 (it contains the secret).
 - `GET /api/capabilities` lists `panel-app-route`.
