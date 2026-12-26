@@ -809,21 +809,36 @@ frontend web
     # The whole body is here before the panel is contacted, so a stalled
     # upload never takes one of its connections: wait (408 after the timeout;
     # the stream counts against the concurrency limit meanwhile) and refuse
-    # what does not fit one buffer. With a Content-Length, complete means
-    # exactly that much is buffered. Without one, wait-for-body returns only
-    # at the end of the body or with a full buffer, so anything well below a
-    # buffer is complete -- counting the URL and headers as received
-    # (txn.panel_head, above), or a long query fills the buffer unnoticed.
-    # req.hdr_val() is a signed 32-bit number, so a Content-Length of 2^32+5
-    # reads as 5 and passed the size rules here. So first the TEXT: at most
-    # five digits after any zeros, or refused.
+    # what is not complete. With a Content-Length, complete means exactly that
+    # much is buffered, in a large buffer when one regular buffer is too small;
+    # if none can be allocated the check fails and the request is refused.
+    # Without one, wait-for-body returns only at the end of the body or with a
+    # full buffer, so anything well below a REGULAR buffer is complete --
+    # counting the URL and headers as received (txn.panel_head, above), or a
+    # long query fills the buffer unnoticed. Unsized bodies never get the
+    # large buffer and keep the small limit.
+    # req.hdr_val() is a signed 32-bit number: a Content-Length of 2^32+5
+    # reads as 5 and passed every size rule below. So first the TEXT: at most
+    # five digits (after any zeros), or refused.
     acl panel_app_cl_short req.fhdr(content-length) -m reg ^0*[0-9]{1,5}$
     http-request deny deny_status 413 if panel_app_req { req.hdr_cnt(content-length) gt 0 } !panel_app_cl_short
     http-request deny deny_status 413 if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body }} }
+    # Large bodies in flight: a few per client (IPv4 address / IPv6 /64), and a
+    # total (its key is the IPv6 discard prefix, which no client has). Only a
+    # request counted here gets a large buffer, and less time to fill it.
+    # sc0 is free: route requests are not in the global table.
+    acl panel_app_big req.hdr_val(content-length) gt {{ panel_app_max_body_unsized }}
+    http-request track-sc0 var(txn.panel_key) table edge-panel-app-large if panel_app_req !panel_app_browser panel_app_big
+    http-request deny deny_status 429 if panel_app_req !panel_app_browser panel_app_big { sc_conn_cur(0) gt {{ panel_app_large_per_client }} } !is_local !is_trusted_ip
+    http-request track-sc2 str(100::) table edge-panel-app if panel_app_req !panel_app_browser panel_app_big
+    http-request deny deny_status 503 if panel_app_req !panel_app_browser panel_app_big { sc_conn_cur(2) gt {{ panel_app_large_limit }} }
+    acl panel_app_sized req.hdr_cnt(content-length) eq 1
+    http-request wait-for-body time {{ panel_app_large_body_timeout }} use-large-buffer if panel_app_req !panel_app_browser panel_app_big panel_app_sized
+    # Every route request, large or not (a no-op once the body is complete).
     http-request wait-for-body time {{ panel_app_body_timeout }} if panel_app_req !panel_app_browser
-    http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser { req.hdr_cnt(content-length) eq 1 }
+    http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser panel_app_sized
     http-request deny deny_status 413 if panel_app_req { var(txn.panel_body) -m found } !{ req.body_len,sub(txn.panel_body) eq 0 }
-    http-request deny deny_status 413 if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } !{ req.body_len,add(txn.panel_head) lt {{ panel_app_max_body + 512 }} }
+    http-request deny deny_status 413 if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } !{ req.body_len,add(txn.panel_head) lt {{ panel_app_max_body_unsized + 512 }} }
     # Blocked and suspended keep precedence: their use_backend above comes first.
     http-request allow if panel_app_req is_blocked_ip
 {%- if suspension_enabled %}

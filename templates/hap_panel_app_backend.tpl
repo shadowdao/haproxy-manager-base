@@ -22,3 +22,7 @@ backend edge-panel-app
     http-request set-header X-WHP-Edge-Auth {{ panel_app.secret }}
     http-request set-header X-WHP-Edge-Client-IP %[var(txn.panel_client)]
     server panel {{ panel_app.upstream }} ssl verify required ca-file @system-ca sni str({{ panel_app.host }}) verifyhost {{ panel_app.host }} maxconn {{ maxconn }} maxqueue {{ maxqueue }}
+
+# Per-client count of large bodies in flight (hap_listener.tpl, sc0).
+backend edge-panel-app-large
+    stick-table type ipv6 size 10k expire 5m store conn_cur

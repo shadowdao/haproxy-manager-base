@@ -151,6 +151,14 @@ global
     cpu-policy first-usable-node
     max-threads-per-group 64
 
+{%- if large_bufsize %}
+
+    # Large buffers (3.4), used ONLY by `wait-for-body ... use-large-buffer`
+    # on the panel app route (hap_listener.tpl). Regular buffers, and so every
+    # other site and the WAF, keep tune.bufsize.
+    tune.bufsize.large {{ large_bufsize }}
+{%- endif %}
+
     # Stats persistence for zero-downtime reloads
     stats-file /var/lib/haproxy/stats.dat
 {%- if coraza_spoe_backend %}

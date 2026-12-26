@@ -4026,10 +4026,28 @@ PANEL_APP_CONN_LIMIT = 16
 PANEL_APP_SERVER_MAXCONN = 56
 PANEL_APP_SERVER_MAXQUEUE = 64
 # A request body is buffered WHOLE at the edge before the panel is contacted,
-# so a stalled upload holds no panel connection. It must therefore fit one
-# HAProxy buffer (16 KB, headers included; a global setting), and arrive
-# within the timeout. MCP and OAuth requests are far smaller than this.
-PANEL_APP_MAX_BODY = 12288
+# so a stalled upload holds no panel connection, and must arrive within the
+# timeout. Two limits (HAProxy 3.4):
+#  - with a Content-Length: PANEL_APP_MAX_BODY, buffered in a LARGE buffer
+#    (tune.bufsize.large, only used by this route's wait-for-body; every other
+#    site keeps tune.bufsize). Completeness is exact (buffered == declared), so
+#    a failed large-buffer allocation denies (413) and never forwards a part.
+#  - without one: PANEL_APP_MAX_BODY_UNSIZED, which must stay BELOW what one
+#    regular buffer holds. HAProxy has no end-of-body fetch, and if a large
+#    buffer cannot be allocated wait-for-body returns with a full regular
+#    buffer, which a larger limit would mistake for a complete body.
+PANEL_APP_MAX_BODY = 65536
+PANEL_APP_MAX_BODY_UNSIZED = 12288
+# 64 KB body + request headers (up to one regular buffer) + HTX overhead.
+PANEL_APP_LARGE_BUFSIZE = 98304
+# Requests over PANEL_APP_MAX_BODY_UNSIZED in flight: per client, and all
+# clients together. HAProxy does not limit large buffers itself, so the total
+# bounds their memory (128 x 96 KB = 12 MB of the 1 GB edge) and the
+# per-client share keeps a few clients from using it up. A slot is held for the
+# whole request, the panel's response included.
+PANEL_APP_LARGE_PER_CLIENT = 4
+PANEL_APP_LARGE_LIMIT = 128
+PANEL_APP_LARGE_BODY_TIMEOUT = '5s'
 PANEL_APP_BODY_TIMEOUT = '10s'
 
 
@@ -4447,6 +4465,17 @@ def build_config(cursor, leave_out=frozenset()):
                      "routed site on this edge")
         panel_app = None
 
+    # The large-buffer pool exists only where the route does.
+    if panel_app:
+        config_parts[0] = template_env.get_template('hap_header.tpl').render(
+            cluster_secret = get_or_create_cluster_secret(),
+            syslog_target = syslog_target,
+            nbthread = nbthread,
+            coraza_spoe_backend = coraza_spoe_backend,
+            large_bufsize = PANEL_APP_LARGE_BUFSIZE,
+            max_reloads = max_reloads,
+        )
+
     # Add Listener Block
     listener_block = template_env.get_template('hap_listener.tpl').render(
         crt_path = SSL_CERTS_DIR,
@@ -4464,6 +4493,10 @@ def build_config(cursor, leave_out=frozenset()):
         panel_app_rate_limit = PANEL_APP_RATE_LIMIT,
         panel_app_conn_limit = PANEL_APP_CONN_LIMIT,
         panel_app_max_body = PANEL_APP_MAX_BODY,
+        panel_app_max_body_unsized = PANEL_APP_MAX_BODY_UNSIZED,
+        panel_app_large_limit = PANEL_APP_LARGE_LIMIT,
+        panel_app_large_per_client = PANEL_APP_LARGE_PER_CLIENT,
+        panel_app_large_body_timeout = PANEL_APP_LARGE_BODY_TIMEOUT,
         panel_app_body_timeout = PANEL_APP_BODY_TIMEOUT,
     )
     config_parts.insert(1, listener_block)

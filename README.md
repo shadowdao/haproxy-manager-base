@@ -619,10 +619,13 @@ For that exact host (case and port ignored), then `GET /api/regenerate`:
 - At most 56 connections to the panel in total (64 more may wait 5 s, then
   503): the panel allows 64 from the edge's one address.
 - `multipart/*` request bodies are refused (400).
-- The body is buffered whole before the panel is contacted: at most 12 KB (413;
-  less if the URL and headers are unusually large) and within 10 s (408). A
-  stalled upload never reaches the panel. A `Content-Length` of more than five
-  digits is refused (413).
+- The body is buffered whole before the panel is contacted, within 10 s (408):
+  at most 64 KB with a `Content-Length` (413), 12 KB without one (413; less if
+  the URL and headers are unusually large). Bodies over 12 KB use HAProxy's
+  large buffers (`tune.bufsize.large`, this route only) and at most 128 of them
+  are in flight at once (503), 4 per client (429); they have 5 s to arrive. A
+  `Content-Length` of more than five digits is refused (413). A stalled upload
+  never reaches the panel.
 - Only `GET`, `HEAD`, `POST`, `DELETE` and `OPTIONS` are passed on; any other
   method on the proxied paths gets 405.
 - With the WAF on, `option http-buffer-request` waits first: a stalled upload

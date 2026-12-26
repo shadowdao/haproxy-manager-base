@@ -991,13 +991,15 @@ class Live(Rendered):
     def test_body_limit(self):
         self.start()
         post = lambda body, **kw: self.req('/mcp', 'POST', body=body, **kw)[0]  # noqa: E731
-        self.assertEqual(post(b'x' * 12288), 401)
-        self.assertEqual(self.seen[-1]['body'], b'x' * 12288)
-        self.assertEqual(post(b'x' * 12289), 413)
+        # With a Content-Length: 64 KB, in a large buffer.
+        for size in (12288, 12289, 30000, 65536):
+            self.assertEqual(post(b'x' * size), 401, size)
+            self.assertEqual(self.seen[-1]['body'], b'x' * size)
+        self.assertEqual(post(b'x' * 65537), 413)
         self.assertEqual(post(b'x' * 100000), 413)
-        # Bigger headers leave less room: refused, never streamed to the panel.
-        self.assertEqual(post(b'x' * 12000, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 413)
-        self.assertEqual(len(self.seen), 1)
+        # Request headers do not eat into it.
+        self.assertEqual(post(b'x' * 65536, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 401)
+        self.assertEqual(len(self.seen), 5)
 
     def test_content_length_cannot_wrap(self):
         # req.hdr_val is signed 32-bit: 2^32+5 reads as 5. No WAF here, so
@@ -1046,6 +1048,27 @@ class Live(Rendered):
             self.assertEqual(self.held + self.seen, [], 'reached the panel, k=%d' % k)
             self.assertEqual(answer, b'HTTP/1.1 413', k)
 
+    def test_large_bodies_in_flight_per_client(self):
+        self.patch(PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=20000, length=60000, streams=10)
+        time.sleep(1)
+        conn.pump(0.1)
+        self.others_still_served()
+        # another client still gets a large request through
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000, source='127.0.0.6')[0], 401)
+        self.assertEqual(sorted(conn.wait(10, 20)), [408] * 4 + [429] * 6)
+
+    def test_large_bodies_in_flight_total(self):
+        self.patch(PANEL_APP_LARGE_LIMIT=3, PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=20000, length=60000, streams=4)
+        time.sleep(1)
+        conn.pump(0.1)
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000, source='127.0.0.6')[0], 503)
+        self.others_still_served()   # small requests are not counted
+        self.assertEqual(sorted(conn.wait(4, 20)), [408] * 3 + [503])
+
     def test_slow_but_complete_body_is_forwarded_whole(self):
         self.start()
         sock = self.hold('127.0.0.2')  # a complete one first, for comparison
@@ -1074,6 +1097,11 @@ class Live(Rendered):
         self.assertRegex(cfg, r'server panel .* maxconn 56 maxqueue 64')
         self.assertIn('timeout queue 5s', cfg.split('\nbackend edge-panel-app')[1])
         self.assertIn('http-request wait-for-body time 10s ', cfg)
+        self.assertIn('\n    tune.bufsize.large 98304\n', cfg)
+        # the header is rendered again for the route: settings must survive
+        self.assertIn('\n    mworker-max-reloads 30\n', cfg)
+        # An unsized body must stay below ONE regular buffer (16 KB).
+        self.assertLessEqual(hm.PANEL_APP_MAX_BODY_UNSIZED, 12288)
 
     def test_ipv6_is_limited_per_64(self):
         self.patch(PANEL_APP_RATE_LIMIT=5)
