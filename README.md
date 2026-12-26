@@ -278,6 +278,22 @@ success, because socat exits 0 either way.
   one verified reload attempt (at most 10 s for the lock plus one reload,
   normally under 2 s) before answering; their response does not depend on it.
 
+## Changes HAProxy would reject
+
+`POST /api/domain` is checked with `haproxy -c` on a copy of the database before
+it is stored. A change HAProxy rejects answers `400` with its message; the
+database, live config and running proxy are unchanged. `503` means another
+change was still running.
+
+Publishing and start-up are unchanged: nothing is left out of the config to make
+it pass. If the stored data already fails the check, changes behave as before
+(stored, not published, `500`), so bad rows can be corrected or deleted one at a
+time. A new backend that fails on its own is still refused.
+
+`GET /api/config/status` says whether the stored data passes (`ok`, `degraded`,
+`failing` with HAProxy's message) and lists skipped domains and blocked IPs.
+Skipped entries are also flagged on `GET /api/blocked-ips` (`skipped`, `error`).
+
 ## Operator scripts (runtime CLI)
 
 Inside the container, `scripts/hapctl.py` is the one tool for HAProxy runtime

@@ -467,7 +467,8 @@ class TestBackupPrimitives(RollbackTestCase):
         touched |= {
             os.path.basename(m)
             for m in re.findall(r"'(/etc/haproxy/[\w.+-]+)'",
-                                inspect.getsource(hm.generate_config))
+                                inspect.getsource(hm.generate_config)
+                                + inspect.getsource(hm.build_config))
         }
 
         unaccounted = touched - backed_up - excluded

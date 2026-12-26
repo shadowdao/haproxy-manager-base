@@ -57,6 +57,7 @@ class Case(unittest.TestCase):
             mock.patch.multiple(hm, SSL_CERTS_DIR='/certs', API_KEY=None,
                                 create_backup=lambda *a, **kw: (True, 'unavailable'),
                                 reload_haproxy_safely=lambda *a, **kw: (True, 'stubbed'),
+                                check_candidate=lambda plan: (True, []),
                                 is_process_running=lambda *a: False,
                                 log_operation=lambda *a, **kw: None,
                                 clear_stale_certbot_locks=lambda: None,

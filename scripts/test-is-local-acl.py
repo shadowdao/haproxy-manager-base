@@ -215,7 +215,7 @@ class IsLocalDefaultScope(unittest.TestCase):
 
     def test_generate_config_passes_the_helper(self):
         import inspect
-        src = inspect.getsource(haproxy_manager.generate_config)
+        src = inspect.getsource(haproxy_manager.build_config)
         self.assertIn('is_local_networks = is_local_networks()', src)
 
 

@@ -175,6 +175,7 @@ class AddDomain(unittest.TestCase):
         self.generate = mock.Mock()
         patcher = mock.patch.multiple(hm, DB_FILE=os.path.join(tmp.name, 'db'), API_KEY=None,
                                       generate_config=self.generate,
+                                      check_candidate=lambda plan: (True, []),
                                       log_operation=mock.Mock())
         patcher.start()
         self.addCleanup(patcher.stop)

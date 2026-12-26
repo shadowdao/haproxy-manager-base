@@ -371,15 +371,25 @@ def clean_ip_or_cidr(value):
     raise ValueError(f'invalid IP address or CIDR: {value!r}')
 
 
-def valid_blocked_entries(values):
-    """The stored entries that may be written to the map or sent to HAProxy."""
-    out = []
+def split_blocked_entries(values):
+    """(entries that may be written to the map, [{'ip_address', 'error'}] not)."""
+    good, skipped = [], []
     for value in values:
         try:
-            out.append(clean_ip_or_cidr(value))
+            good.append(clean_ip_or_cidr(value))
         except ValueError as e:
             logger.error(f"Skipping stored blocked IP: {e}")
-    return list(dict.fromkeys(out))
+            skipped.append({'ip_address': value, 'error': str(e)})
+    return list(dict.fromkeys(good)), skipped
+
+
+def valid_blocked_entries(values):
+    """The stored entries that may be written to the map or sent to HAProxy."""
+    return split_blocked_entries(values)[0]
+
+
+def blocked_ips_map_content(entries):
+    return ''.join(f"{ip} 1\n" for ip in entries)
 
 
 def validate_ip_address(ip_string):
@@ -1529,7 +1539,7 @@ def health_check():
 # quarantine + `certbot delete` would act on the larger bundles).
 EDGE_CAPABILITIES = ['bundle_renewed_flag', 'san_overlap_retirement',
                      'unreachable_names', 'retired_lineage_tree',
-                     'panel-app-route']
+                     'panel-app-route', 'config-status']
 
 
 def _image_version():
@@ -1547,6 +1557,23 @@ def _image_version():
 def get_capabilities():
     return jsonify({'version': _image_version(), 'capabilities': EDGE_CAPABILITIES})
 
+
+@app.route('/api/config/status', methods=['GET'])
+@require_api_key
+def config_status():
+    """What the stored data has that HAProxy does not get, and whether it passes."""
+    try:
+        with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+            conn.row_factory = sqlite3.Row
+            plan = build_config(conn.cursor())
+        ok, message = check_candidate(plan)
+        status = 'failing' if not ok else (
+            'degraded' if plan['problems'] or plan['skipped_ips'] else 'ok')
+        return jsonify({'status': status, 'error': message or None,
+                        'domains': plan['problems'], 'blocked_ips': plan['skipped_ips']})
+    except Exception as e:
+        log_operation('config_status', False, str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 @app.route('/api/regenerate', methods=['GET'])
 @require_api_key
@@ -1615,86 +1642,96 @@ def add_domain():
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
     try:
-        with sqlite3.connect(DB_FILE) as conn:
-            cursor = conn.cursor()
+        with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+            existing_domain = conn.execute(
+                'SELECT id, ssl_enabled FROM domains WHERE domain = ?', (domain,)).fetchone()
 
-            # Check if domain already exists
-            cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
-            existing_domain = cursor.fetchone()
+        candidate = [{'server_name': server.get('name'),
+                      'server_address': server.get('address'),
+                      'server_port': server.get('port'),
+                      'server_options': server.get('options')}
+                     for server in servers]
+        try:
+            cleaned = [clean_server(server) for server in candidate]
+            names = [server['server_name'] for server in cleaned]
+            repeated = sorted({n for n in names if names.count(n) > 1})
+            if repeated:
+                raise ValueError(f'duplicate server name: {", ".join(repeated)}')
+            render_backend(backend_name, template_override,
+                           existing_domain[1] if existing_domain else 0, cleaned)
+        except Exception as e:
+            message = (f"Backend for {domain} cannot be built from template "
+                       f"{backend_template_file(template_override)}: {type(e).__name__}: {e}")
+            log_operation('add_domain', False, message)
+            return jsonify({'status': 'error', 'message': message}), 400
+    except Exception as e:
+        log_operation('add_domain', False, str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
-            candidate = [{'server_name': server.get('name'),
-                          'server_address': server.get('address'),
-                          'server_port': server.get('port'),
-                          'server_options': server.get('options')}
-                         for server in servers]
-            try:
-                cleaned = [clean_server(server) for server in candidate]
-                render_backend(backend_name, template_override,
-                               existing_domain[1] if existing_domain else 0, cleaned)
-            except Exception as e:
-                message = (f"Backend for {domain} cannot be built from template "
-                           f"{backend_template_file(template_override)}: {type(e).__name__}: {e}")
-                log_operation('add_domain', False, message)
-                return jsonify({'status': 'error', 'message': message}), 400
+    def apply(cursor):
+        cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
+        existing_domain = cursor.fetchone()
 
-            if existing_domain:
-                # Domain exists - update it while preserving SSL settings
-                domain_id = existing_domain[0]
-                ssl_enabled = existing_domain[1]
-                ssl_cert_path = existing_domain[2]
+        if existing_domain:
+            # Domain exists - update it while preserving SSL settings
+            domain_id = existing_domain[0]
+            ssl_enabled = existing_domain[1]
+            ssl_cert_path = existing_domain[2]
 
-                cursor.execute('''
-                    UPDATE domains
-                    SET template_override = ?, is_wildcard = ?
-                    WHERE id = ?
-                ''', (template_override, 1 if is_wildcard else 0, domain_id))
+            cursor.execute('''
+                UPDATE domains
+                SET template_override = ?, is_wildcard = ?
+                WHERE id = ?
+            ''', (template_override, 1 if is_wildcard else 0, domain_id))
 
-                # Update backend or create if doesn't exist
-                cursor.execute('SELECT id FROM backends WHERE domain_id = ?', (domain_id,))
-                backend_result = cursor.fetchone()
+            # Update backend or create if doesn't exist
+            cursor.execute('SELECT id FROM backends WHERE domain_id = ?', (domain_id,))
+            backend_result = cursor.fetchone()
 
-                if backend_result:
-                    backend_id = backend_result[0]
-                    # Update existing backend name
-                    cursor.execute('UPDATE backends SET name = ? WHERE id = ?', (backend_name, backend_id))
-                    # Remove old servers
-                    cursor.execute('DELETE FROM backend_servers WHERE backend_id = ?', (backend_id,))
-                else:
-                    # Create new backend
-                    cursor.execute('INSERT INTO backends (name, domain_id) VALUES (?, ?)',
-                                  (backend_name, domain_id))
-                    backend_id = cursor.lastrowid
-
-                logger.info(f"Updated existing domain {domain} (preserved SSL: enabled={ssl_enabled}, cert={ssl_cert_path})")
+            if backend_result:
+                backend_id = backend_result[0]
+                # Update existing backend name
+                cursor.execute('UPDATE backends SET name = ? WHERE id = ?', (backend_name, backend_id))
+                # Remove old servers
+                cursor.execute('DELETE FROM backend_servers WHERE backend_id = ?', (backend_id,))
             else:
-                # New domain - insert it
-                cursor.execute('INSERT INTO domains (domain, template_override, is_wildcard) VALUES (?, ?, ?)',
-                              (domain, template_override, 1 if is_wildcard else 0))
-                domain_id = cursor.lastrowid
-
-                # Add backend
+                # Create new backend
                 cursor.execute('INSERT INTO backends (name, domain_id) VALUES (?, ?)',
                               (backend_name, domain_id))
                 backend_id = cursor.lastrowid
 
-                logger.info(f"Added new domain {domain}")
+            logger.info(f"Updated existing domain {domain} (preserved SSL: enabled={ssl_enabled}, cert={ssl_cert_path})")
+        else:
+            # New domain - insert it
+            cursor.execute('INSERT INTO domains (domain, template_override, is_wildcard) VALUES (?, ?, ?)',
+                          (domain, template_override, 1 if is_wildcard else 0))
+            domain_id = cursor.lastrowid
 
-            # Add/update backend servers
-            for server, given in zip(cleaned, candidate):
-                options = None if given['server_options'] is None else server['server_options']
-                cursor.execute('''
-                    INSERT INTO backend_servers
-                    (backend_id, server_name, server_address, server_port, server_options)
-                    VALUES (?, ?, ?, ?, ?)
-                ''', (backend_id, server['server_name'], server['server_address'],
-                     server['server_port'], options))
+            # Add backend
+            cursor.execute('INSERT INTO backends (name, domain_id) VALUES (?, ?)',
+                          (backend_name, domain_id))
+            backend_id = cursor.lastrowid
 
-        # Close cursor and connection
-        cursor.close()
-        conn.close()
-        generate_config()
+            logger.info(f"Added new domain {domain}")
+
+        # Add/update backend servers
+        for server, given in zip(cleaned, candidate):
+            options = None if given['server_options'] is None else server['server_options']
+            cursor.execute('''
+                INSERT INTO backend_servers
+                (backend_id, server_name, server_address, server_port, server_options)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (backend_id, server['server_name'], server['server_address'],
+                 server['server_port'], options))
+        return domain_id
+
+    try:
+        domain_id = commit_change(apply, domain)
         log_operation('add_domain', True, f'Domain {domain} configured successfully')
         return jsonify({'status': 'success', 'domain_id': domain_id})
+    except ConfigError as e:
+        log_operation('add_domain', False, str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), e.status
     except Exception as e:
         log_operation('add_domain', False, str(e))
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -2820,51 +2857,54 @@ def remove_domain():
         return jsonify({'status': 'error', 'message': 'Domain is required'}), 400
 
     try:
-        with sqlite3.connect(DB_FILE) as conn:
-            cursor = conn.cursor()
+        # Under the lock from the lookup to the commit: SQLite reuses ids, so
+        # another change must not come in between.
+        with config_lock():
+            with sqlite3.connect(DB_FILE) as conn:
+                cursor = conn.cursor()
 
-            # Get domain ID and SSL status
-            cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
-            domain_result = cursor.fetchone()
-
-            if not domain_result and isinstance(domain, str):
-                domain = domain.strip()
+                # Get domain ID and SSL status
                 cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
                 domain_result = cursor.fetchone()
 
-            if not domain_result:
-                log_operation('remove_domain', False, f'Domain {domain} not found')
-                return jsonify({'status': 'error', 'message': 'Domain not found'}), 404
+                if not domain_result and isinstance(domain, str):
+                    domain = domain.strip()
+                    cursor.execute('SELECT id, ssl_enabled, ssl_cert_path FROM domains WHERE domain = ?', (domain,))
+                    domain_result = cursor.fetchone()
 
-            domain_id, ssl_enabled, ssl_cert_path = domain_result
+                if not domain_result:
+                    log_operation('remove_domain', False, f'Domain {domain} not found')
+                    return jsonify({'status': 'error', 'message': 'Domain not found'}), 404
 
-            # Get backend IDs associated with this domain
-            cursor.execute('SELECT id FROM backends WHERE domain_id = ?', (domain_id,))
-            backend_ids = [row[0] for row in cursor.fetchall()]
+                domain_id, ssl_enabled, ssl_cert_path = domain_result
 
-            # Delete backend servers
-            for backend_id in backend_ids:
-                cursor.execute('DELETE FROM backend_servers WHERE backend_id = ?', (backend_id,))
+                # Get backend IDs associated with this domain
+                cursor.execute('SELECT id FROM backends WHERE domain_id = ?', (domain_id,))
+                backend_ids = [row[0] for row in cursor.fetchall()]
 
-            # Delete backends
-            cursor.execute('DELETE FROM backends WHERE domain_id = ?', (domain_id,))
+                # Delete backend servers
+                for backend_id in backend_ids:
+                    cursor.execute('DELETE FROM backend_servers WHERE backend_id = ?', (backend_id,))
 
-            # Delete domain
-            cursor.execute('DELETE FROM domains WHERE id = ?', (domain_id,))
+                # Delete backends
+                cursor.execute('DELETE FROM backends WHERE domain_id = ?', (domain_id,))
 
-            # Refcount the certificate BEFORE anything is unlinked or deleted,
-            # with the row above already gone so the query answers "who else
-            # still needs this". One .pem serves many names: request_ssl_bundle()
-            # issues a single SAN cert and points EVERY included domain's row at
-            # the same /etc/haproxy/certs/<primary>.pem. Removing one of those
-            # names used to os.remove() that file and `certbot delete` its
-            # lineage unconditionally - taking HTTPS down for every other name
-            # in the bundle, and destroying the only recoverable copy with it.
-            cert_path_users = domains_referencing_cert_path(cursor, ssl_cert_path)
-            lineage = lineage_name_for_cert_path(ssl_cert_path) if ssl_cert_path else None
-            # The lineage to delete is the one this domain's bundle came from,
-            # not the domain's own name - for a SAN member those differ.
-            lineage_users = domains_referencing_lineage(cursor, lineage)
+                # Delete domain
+                cursor.execute('DELETE FROM domains WHERE id = ?', (domain_id,))
+
+                # Refcount the certificate BEFORE anything is unlinked or deleted,
+                # with the row above already gone so the query answers "who else
+                # still needs this". One .pem serves many names: request_ssl_bundle()
+                # issues a single SAN cert and points EVERY included domain's row at
+                # the same /etc/haproxy/certs/<primary>.pem. Removing one of those
+                # names used to os.remove() that file and `certbot delete` its
+                # lineage unconditionally - taking HTTPS down for every other name
+                # in the bundle, and destroying the only recoverable copy with it.
+                cert_path_users = domains_referencing_cert_path(cursor, ssl_cert_path)
+                lineage = lineage_name_for_cert_path(ssl_cert_path) if ssl_cert_path else None
+                # The lineage to delete is the one this domain's bundle came from,
+                # not the domain's own name - for a SAN member those differ.
+                lineage_users = domains_referencing_lineage(cursor, lineage)
 
         cert_retained_for = []
         lineage_retained_for = []
@@ -2921,6 +2961,9 @@ def remove_domain():
             'lineage_retained_for': lineage_retained_for,
         })
 
+    except ConfigError as e:
+        log_operation('remove_domain', False, str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), e.status
     except Exception as e:
         log_operation('remove_domain', False, str(e))
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -2935,6 +2978,10 @@ def get_blocked_ips():
             cursor = conn.cursor()
             cursor.execute('SELECT * FROM blocked_ips ORDER BY blocked_at DESC')
             blocked_ips = [dict(row) for row in cursor.fetchall()]
+            for row in blocked_ips:
+                skipped = split_blocked_entries([row['ip_address']])[1]
+                if skipped:
+                    row['skipped'], row['error'] = True, skipped[0]['error']
             log_operation('get_blocked_ips', True)
             return jsonify(blocked_ips)
     except Exception as e:
@@ -3096,7 +3143,7 @@ def sync_blocked_ips():
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT ip_address FROM blocked_ips ORDER BY ip_address')
-            blocked_ips = valid_blocked_entries(row[0] for row in cursor.fetchall())
+            blocked_ips, skipped = split_blocked_entries(row[0] for row in cursor.fetchall())
         
         # Clear the runtime map and re-add every blocked IP. The map is
         # referenced by FILE PATH: `clear map #0` (what this used to send, with
@@ -3181,6 +3228,7 @@ def sync_blocked_ips():
             'synced_ips': synced,
             'accepted_commands': accepted,
             'missing_ips': missing[:50],
+            'skipped_ips': skipped[:50],
             'runtime_map_synced': ok
         }), (200 if ok else 207)
     except Exception as e:
@@ -3543,8 +3591,14 @@ def clear_expired_blocks():
                 # the runtime map: a CLI call can take up to its timeout, and
                 # holding the SQLite write lock that long blocks every other
                 # writer (block/unblock requests) behind it.
-                for ip in expired_ips:
-                    cursor.execute('DELETE FROM blocked_ips WHERE ip_address = ?', (ip,))
+                # Only what is still expired: temporary_block() may have
+                # renewed a block since the SELECT.
+                candidates, expired_ips = expired_ips, []
+                for ip in candidates:
+                    cursor.execute('DELETE FROM blocked_ips WHERE ip_address = ? '
+                                   'AND expiry_time < ?', (ip, current_time.isoformat()))
+                    if cursor.rowcount:
+                        expired_ips.append(ip)
                 conn.commit()
 
         for i, ip in enumerate(expired_ips):
@@ -4128,383 +4182,400 @@ def wildcard_shadowed_hosts(unbuilt_hosts, unbuilt_wildcards, routed_hosts, rout
              for s in sorted(filter(covered, suffixes))])
 
 
-def generate_config():
-    try:
-        conn = sqlite3.connect(DB_FILE)
-        # Enable dictionary-like access to rows
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+_SECTION_NAME_RE = re.compile(r'(?m)^[ \t]*(?:backend|listen)[ \t]+(\S+)')
 
-        query = '''
-            SELECT
-                d.id as domain_id,
-                d.domain,
-                d.ssl_enabled,
-                d.ssl_cert_path,
-                d.template_override,
-                d.is_wildcard,
-                b.id as backend_id,
-                b.name as backend_name
-            FROM domains d
-            LEFT JOIN backends b ON d.id = b.domain_id
-        '''
-        cursor.execute(query)
 
-        # Fetch and immediately convert to list of dicts to avoid any cursor issues
-        domains = [dict(domain) for domain in cursor.fetchall()]
-        
-        # Get blocked IPs
-        cursor.execute('SELECT ip_address FROM blocked_ips')
-        blocked_ips = [row[0] for row in cursor.fetchall()]
-        
-        config_parts = []
+def build_config(cursor, leave_out=frozenset()):
+    """Render the whole config set from the rows `cursor` sees. Writes none of it.
 
-        # Snapshot the last-known-good config BEFORE anything below touches a
-        # file in /etc/haproxy. Everything this function writes (haproxy.cfg,
-        # blocked_ips.map, coraza-spoe.cfg) is validated as one set by
-        # `haproxy -c`, so the rollback point has to predate the first of them.
-        # Taking it here (rather than inside reload_haproxy_safely(), which runs
-        # after the writes) is what makes rollback real - see create_backup().
-        backup_ok, backup_status = create_backup()
-        if not backup_ok:
-            # Could not even attempt a snapshot (I/O error). Writing a new
-            # config now would leave us with no way back, so refuse.
-            raise Exception(
-                "Refusing to regenerate config: failed to back up the current "
-                "configuration, so a failed change could not be rolled back"
+    leave_out: domain ids not to build (only used to check a change).
+    """
+    query = '''
+        SELECT
+            d.id as domain_id,
+            d.domain,
+            d.ssl_enabled,
+            d.ssl_cert_path,
+            d.template_override,
+            d.is_wildcard,
+            b.id as backend_id,
+            b.name as backend_name
+        FROM domains d
+        LEFT JOIN backends b ON d.id = b.domain_id
+    '''
+    cursor.execute(query)
+
+    # Fetch and immediately convert to list of dicts to avoid any cursor issues
+    domains = [dict(domain) for domain in cursor.fetchall()]
+    
+    # Get blocked IPs
+    cursor.execute('SELECT ip_address FROM blocked_ips')
+    blocked_ips = [row[0] for row in cursor.fetchall()]
+    
+    config_parts = []
+    files = {}
+
+    # Optional Coraza WAF integration. When HAPROXY_CORAZA_SPOE_BACKEND is
+    # set on the haproxy-manager container, we render an extra TCP backend
+    # pointing at a coraza-spoa sidecar AND inject a `filter spoe ...` line
+    # into the frontend via hap_listener.tpl. Unset (the default for
+    # standalone deployments, home networks, and any non-WHP use of this
+    # image) -> the generated haproxy.cfg is byte-identical to today's.
+    coraza_spoe_backend = os.environ.get('HAPROXY_CORAZA_SPOE_BACKEND')
+
+    # Optional site-suspension routing. When HAPROXY_SUSPENSION_ENABLED is
+    # set (any truthy value), the frontend gets an ACL that rewrites the
+    # path to /suspended and routes through default-backend for any host
+    # listed in /etc/haproxy/suspended_domains.list. The /suspended Flask
+    # route in this same process returns HTTP 503 + a static page — no
+    # separate container needed (mirrors the existing /blocked-ip pattern).
+    # Same opt-in shape as Coraza: unset -> config byte-identical to today.
+    # We just ensure the list file exists (haproxy refuses to start with
+    # `-f` pointing at a missing file).
+    suspension_raw = os.environ.get('HAPROXY_SUSPENSION_ENABLED', '').strip().lower()
+    suspension_enabled = suspension_raw in ('1', 'true', 'yes', 'on')
+    if suspension_enabled:
+        suspended_list_path = '/etc/haproxy/suspended_domains.list'
+        if not os.path.exists(suspended_list_path):
+            try:
+                with open(suspended_list_path, 'w') as f:
+                    f.write('')
+                os.chmod(suspended_list_path, 0o644)
+                logger.info(f"Created empty {suspended_list_path}")
+            except Exception as e:
+                logger.error(f"Failed to create {suspended_list_path}: {e}")
+
+    # Access-log destination for the `log` line in the global section:
+    # the in-container receiver's UNIX socket (scripts/haproxy-log-receiver.py),
+    # given relative to haproxy's chroot (/var/lib/haproxy) -- see
+    # hap_header.tpl. HAPROXY_SYSLOG_TARGET overrides it (`<ip>:<port>` for
+    # a remote collector). The old default, 172.18.0.1:514 (host rsyslog on
+    # the docker bridge), had no listener on the fleet.
+    syslog_target = (os.environ.get('HAPROXY_SYSLOG_TARGET', '').strip()
+                     or DEFAULT_LOG_TARGET)
+
+    # Default splash for unrouted hosts (server hostname, bare IP, unknown
+    # names) answered by HAProxy before the WAF -- see hap_listener.tpl.
+    # ON by default: it depends on no sidecar and only changes what an
+    # unrouted request sees. HAPROXY_DEFAULT_SPLASH=off restores the old
+    # default-backend page (WAF-inspected).
+    splash_raw = os.environ.get('HAPROXY_DEFAULT_SPLASH', '').strip().lower()
+    default_splash = splash_raw not in ('0', 'false', 'no', 'off')
+
+    http3_raw = os.environ.get('HAPROXY_HTTP3', '').strip().lower()
+    http3_disabled = http3_raw in ('0', 'false', 'no', 'off')
+
+    # Optional per-host thread count (global `nbthread`). Unset/invalid =
+    # not rendered = HAProxy's automatic choice, byte-identical config.
+    nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
+
+    xmlrpc_limit, xmlrpc_window, xmlrpc_exempt = xmlrpc_limit_settings()
+
+    warn_shadowed_custom_templates()
+
+    # Add Haproxy Default Headers
+    default_headers = template_env.get_template('hap_header.tpl').render(
+        cluster_secret = get_or_create_cluster_secret(),
+        syslog_target = syslog_target,
+        nbthread = nbthread,
+        coraza_spoe_backend = coraza_spoe_backend,
+    )
+    config_parts.append(default_headers)
+
+    # Add Let's Encrypt
+    letsencrypt_acl = template_env.get_template('hap_letsencrypt.tpl').render()
+    config_parts.append(letsencrypt_acl)
+    config_acls = []
+    config_backends = []
+    # Every name a routing ACL is rendered for (default splash lists).
+    routed_hosts = []
+    routed_wildcards = []
+    unbuilt_hosts = []
+    unbuilt_wildcards = []
+    problems = []
+
+    def not_routed(domain, reason):
+        problems.append({'domain': domain['domain'], 'backend': domain['backend_name'],
+                         'reason': reason})
+
+    # Add default backend rule (will be used when no domain matches)
+    default_rule = "    # Default backend for unmatched domains\n    default_backend default-backend\n"
+    config_parts.append(default_rule)
+    
+    # Split domains into exact and wildcard for ACL ordering
+    exact_domains = [d for d in domains if not d.get('is_wildcard')]
+    wildcard_domains = [d for d in domains if d.get('is_wildcard')]
+
+    # HAProxy rejects a second backend of the same name, and a second rule
+    # for a routed name never matches. Rows stored as they are used go
+    # first, so an untrimmed copy cannot displace one.
+    backend_names = set(FIXED_BACKEND_NAMES)
+    routed_keys = set()
+
+    def routed_key(domain):
+        name = str(domain['domain']).strip().lower()
+        wild = bool(domain.get('is_wildcard'))
+        return (wild, name.removeprefix('*.') if wild else name)
+
+    for group in (exact_domains, wildcard_domains):
+        group.sort(key=lambda d: d['domain'] != str(d['domain']).strip())
+
+    # Helper to generate backend config for a domain
+    def generate_backend_for_domain(domain):
+        if domain['domain_id'] in leave_out:
+            return False
+        try:
+            cursor.execute('''
+                SELECT * FROM backend_servers WHERE backend_id = ?
+            ''', (domain['backend_id'],))
+            servers = [dict(server) for server in cursor.fetchall()]
+
+            clean_domain(domain['domain'])
+            if domain['template_override'] is not None:
+                logger.info(f"Template Override is set to: {domain['template_override']}")
+            block = render_backend(
+                domain['backend_name'], domain['template_override'],
+                domain['ssl_enabled'], servers)
+            emitted = _SECTION_NAME_RE.findall(block)
+            repeated = sorted(backend_names.intersection(emitted))
+            if repeated:
+                raise ValueError(f'backend already defined: {", ".join(repeated)}')
+            backend_names.update(emitted)
+            config_backends.append(block)
+            logger.debug(f"Added backend block for: {domain['backend_name']}")
+            return True
+        except Exception as e:
+            logger.warning(f"Domain {domain['domain']!r} is NOT routed: template "
+                           f"{backend_template_file(domain['template_override'])} failed for backend "
+                           f"{domain['backend_name']}: {type(e).__name__}: {e}")
+            not_routed(domain, f'{type(e).__name__}: {e}')
+            return False
+
+    # First pass: exact domain ACLs (higher priority - evaluated first)
+    for domain in exact_domains:
+        if not domain['backend_name']:
+            # Expected for domains registered without a proxy backend (e.g. the
+            # panel's own hostname, present only for certificate management).
+            # Log at INFO — not WARNING — so it doesn't trip log monitors as an
+            # error; it recurs on every generate_config by design.
+            logger.info(f"Skipping domain {domain['domain']} - no proxy backend (cert/management-only)")
+            continue
+
+        if routed_key(domain) in routed_keys:
+            logger.warning(f"Skipping duplicate of an already routed domain: {domain['domain']!r}")
+            not_routed(domain, 'duplicate of an already routed name')
+            continue
+
+        if not generate_backend_for_domain(domain):
+            unbuilt_hosts.append(domain['domain'])
+            continue
+
+        try:
+            domain_acl = template_env.get_template('hap_subdomain_acl.tpl').render(
+                domain=domain['domain'].strip(),
+                name=domain['backend_name'].strip()
             )
-
-        # Optional Coraza WAF integration. When HAPROXY_CORAZA_SPOE_BACKEND is
-        # set on the haproxy-manager container, we render an extra TCP backend
-        # pointing at a coraza-spoa sidecar AND inject a `filter spoe ...` line
-        # into the frontend via hap_listener.tpl. Unset (the default for
-        # standalone deployments, home networks, and any non-WHP use of this
-        # image) -> the generated haproxy.cfg is byte-identical to today's.
-        coraza_spoe_backend = os.environ.get('HAPROXY_CORAZA_SPOE_BACKEND')
-
-        # Optional site-suspension routing. When HAPROXY_SUSPENSION_ENABLED is
-        # set (any truthy value), the frontend gets an ACL that rewrites the
-        # path to /suspended and routes through default-backend for any host
-        # listed in /etc/haproxy/suspended_domains.list. The /suspended Flask
-        # route in this same process returns HTTP 503 + a static page — no
-        # separate container needed (mirrors the existing /blocked-ip pattern).
-        # Same opt-in shape as Coraza: unset -> config byte-identical to today.
-        # We just ensure the list file exists (haproxy refuses to start with
-        # `-f` pointing at a missing file).
-        suspension_raw = os.environ.get('HAPROXY_SUSPENSION_ENABLED', '').strip().lower()
-        suspension_enabled = suspension_raw in ('1', 'true', 'yes', 'on')
-        if suspension_enabled:
-            suspended_list_path = '/etc/haproxy/suspended_domains.list'
-            if not os.path.exists(suspended_list_path):
-                try:
-                    with open(suspended_list_path, 'w') as f:
-                        f.write('')
-                    os.chmod(suspended_list_path, 0o644)
-                    logger.info(f"Created empty {suspended_list_path}")
-                except Exception as e:
-                    logger.error(f"Failed to create {suspended_list_path}: {e}")
-
-        # Access-log destination for the `log` line in the global section:
-        # the in-container receiver's UNIX socket (scripts/haproxy-log-receiver.py),
-        # given relative to haproxy's chroot (/var/lib/haproxy) -- see
-        # hap_header.tpl. HAPROXY_SYSLOG_TARGET overrides it (`<ip>:<port>` for
-        # a remote collector). The old default, 172.18.0.1:514 (host rsyslog on
-        # the docker bridge), had no listener on the fleet.
-        syslog_target = (os.environ.get('HAPROXY_SYSLOG_TARGET', '').strip()
-                         or DEFAULT_LOG_TARGET)
-
-        # Default splash for unrouted hosts (server hostname, bare IP, unknown
-        # names) answered by HAProxy before the WAF -- see hap_listener.tpl.
-        # ON by default: it depends on no sidecar and only changes what an
-        # unrouted request sees. HAPROXY_DEFAULT_SPLASH=off restores the old
-        # default-backend page (WAF-inspected).
-        splash_raw = os.environ.get('HAPROXY_DEFAULT_SPLASH', '').strip().lower()
-        default_splash = splash_raw not in ('0', 'false', 'no', 'off')
-
-        http3_raw = os.environ.get('HAPROXY_HTTP3', '').strip().lower()
-        http3_disabled = http3_raw in ('0', 'false', 'no', 'off')
-
-        # Optional per-host thread count (global `nbthread`). Unset/invalid =
-        # not rendered = HAProxy's automatic choice, byte-identical config.
-        nbthread = parse_nbthread(os.environ.get('HAPROXY_NBTHREAD'))
-
-        xmlrpc_limit, xmlrpc_window, xmlrpc_exempt = xmlrpc_limit_settings()
-
-        warn_shadowed_custom_templates()
-
-        # Add Haproxy Default Headers
-        default_headers = template_env.get_template('hap_header.tpl').render(
-            cluster_secret = get_or_create_cluster_secret(),
-            syslog_target = syslog_target,
-            nbthread = nbthread,
-            coraza_spoe_backend = coraza_spoe_backend,
-        )
-        config_parts.append(default_headers)
-
-        # Update blocked IPs map file first. promote_backup=False: the rollback
-        # snapshot was taken a few lines above and this map is part of the
-        # not-yet-validated change, so refreshing the backup copy here would
-        # overwrite the bytes rollback needs - the same class of bug as backing
-        # up after the write.
-        update_blocked_ips_map(promote_backup=False)
-
-        # Add Let's Encrypt
-        letsencrypt_acl = template_env.get_template('hap_letsencrypt.tpl').render()
-        config_parts.append(letsencrypt_acl)
-        config_acls = []
-        config_backends = []
-        # Every name a routing ACL is rendered for (default splash lists).
-        routed_hosts = []
-        routed_wildcards = []
-        unbuilt_hosts = []
-        unbuilt_wildcards = []
-
-        # Add default backend rule (will be used when no domain matches)
-        default_rule = "    # Default backend for unmatched domains\n    default_backend default-backend\n"
-        config_parts.append(default_rule)
-        
-        # Split domains into exact and wildcard for ACL ordering
-        exact_domains = [d for d in domains if not d.get('is_wildcard')]
-        wildcard_domains = [d for d in domains if d.get('is_wildcard')]
-
-        # HAProxy rejects a second backend of the same name, and a second rule
-        # for a routed name never matches. Rows stored as they are used go
-        # first, so an untrimmed copy cannot displace one.
-        backend_names = set(FIXED_BACKEND_NAMES)
-        routed_keys = set()
-
-        def routed_key(domain):
-            name = str(domain['domain']).strip().lower()
-            wild = bool(domain.get('is_wildcard'))
-            return (wild, name.removeprefix('*.') if wild else name)
-
-        for group in (exact_domains, wildcard_domains):
-            group.sort(key=lambda d: d['domain'] != str(d['domain']).strip())
-
-        # Helper to generate backend config for a domain
-        def generate_backend_for_domain(domain):
-            try:
-                cursor.execute('''
-                    SELECT * FROM backend_servers WHERE backend_id = ?
-                ''', (domain['backend_id'],))
-                servers = [dict(server) for server in cursor.fetchall()]
-
-                clean_domain(domain['domain'])
-                if domain['template_override'] is not None:
-                    logger.info(f"Template Override is set to: {domain['template_override']}")
-                block = render_backend(
-                    domain['backend_name'], domain['template_override'],
-                    domain['ssl_enabled'], servers)
-                emitted = re.findall(r'(?m)^[ \t]*(?:backend|listen)[ \t]+(\S+)', block)
-                repeated = sorted(backend_names.intersection(emitted))
-                if repeated:
-                    raise ValueError(f'backend already defined: {", ".join(repeated)}')
-                backend_names.update(emitted)
-                config_backends.append(block)
-                logger.info(f"Added backend block for: {domain['backend_name']}")
-                return True
-            except Exception as e:
-                logger.warning(f"Domain {domain['domain']!r} is NOT routed: template "
-                               f"{backend_template_file(domain['template_override'])} failed for backend "
-                               f"{domain['backend_name']}: {type(e).__name__}: {e}")
-                return False
-
-        # First pass: exact domain ACLs (higher priority - evaluated first)
-        for domain in exact_domains:
-            if not domain['backend_name']:
-                # Expected for domains registered without a proxy backend (e.g. the
-                # panel's own hostname, present only for certificate management).
-                # Log at INFO — not WARNING — so it doesn't trip log monitors as an
-                # error; it recurs on every generate_config by design.
-                logger.info(f"Skipping domain {domain['domain']} - no proxy backend (cert/management-only)")
-                continue
-
-            if routed_key(domain) in routed_keys:
-                logger.warning(f"Skipping duplicate of an already routed domain: {domain['domain']!r}")
-                continue
-
-            if not generate_backend_for_domain(domain):
-                unbuilt_hosts.append(domain['domain'])
-                continue
-
-            try:
-                domain_acl = template_env.get_template('hap_subdomain_acl.tpl').render(
-                    domain=domain['domain'].strip(),
-                    name=domain['backend_name'].strip()
-                )
-                config_acls.append(domain_acl)
-                routed_hosts.append(domain['domain'].strip())
-                routed_keys.add(routed_key(domain))
-                logger.info(f"Added ACL for domain: {domain['domain']}")
-            except Exception as e:
-                logger.error(f"Error generating domain ACL for {domain['domain']}: {e}")
-                continue
-
-        # Second pass: wildcard domain ACLs (lower priority - evaluated after exact matches)
-        for domain in wildcard_domains:
-            if not domain['backend_name']:
-                # See note above — INFO, not WARNING; expected for cert/management-only domains.
-                logger.info(f"Skipping wildcard domain {domain['domain']} - no proxy backend (cert/management-only)")
-                continue
-
-            if routed_key(domain) in routed_keys:
-                logger.warning(f"Skipping duplicate of an already routed wildcard: {domain['domain']!r}")
-                continue
-
-            if not generate_backend_for_domain(domain):
-                unbuilt_wildcards.append('.' + domain['domain'].removeprefix('*.'))
-                continue
-
-            try:
-                # Strip *. prefix to get base domain for hdr_end matching
-                base_domain = domain['domain'].strip()
-                if base_domain.startswith('*.'):
-                    base_domain = base_domain[2:]
-
-                domain_acl = template_env.get_template('hap_wildcard_acl.tpl').render(
-                    domain=domain['domain'].strip(),
-                    name=domain['backend_name'].strip(),
-                    base_domain=base_domain
-                )
-                config_acls.append(domain_acl)
-                routed_wildcards.append('.' + base_domain)
-                routed_keys.add(routed_key(domain))
-                logger.info(f"Added wildcard ACL for domain: {domain['domain']}")
-            except Exception as e:
-                logger.error(f"Error generating wildcard ACL for {domain['domain']}: {e}")
-                continue
-
-        # A domain with no backend must not fall through to a wildcard covering it.
-        unbuilt_exact, unbuilt_suffixes = wildcard_shadowed_hosts(
-            unbuilt_hosts, unbuilt_wildcards, routed_hosts, routed_wildcards)
-        if unbuilt_exact or unbuilt_suffixes:
-            config_acls.insert(0, "    use_backend default-backend if unbuilt_host\n")
-
-        # A real site on that name wins over the panel app route.
-        panel_app = panel_app_route()
-        if panel_app and panel_app['host'] in {
-                h.strip().lower() for h in routed_hosts + unbuilt_hosts}:
-            logger.error(f"Panel app route NOT rendered: {panel_app['host']} is a "
-                         "routed site on this edge")
-            panel_app = None
-
-        # Add Listener Block
-        listener_block = template_env.get_template('hap_listener.tpl').render(
-            crt_path = SSL_CERTS_DIR,
-            coraza_spoe_backend = coraza_spoe_backend,
-            suspension_enabled = suspension_enabled,
-            default_splash = default_splash,
-            http3_disabled = http3_disabled,
-            bridge_gateways = bridge_gateways(),
-            is_local_networks = is_local_networks(),
-            xmlrpc_limit = xmlrpc_limit,
-            xmlrpc_exempt = xmlrpc_exempt,
-            unbuilt_exact = unbuilt_exact,
-            unbuilt_suffixes = unbuilt_suffixes,
-            panel_app = panel_app,
-            panel_app_rate_limit = PANEL_APP_RATE_LIMIT,
-            panel_app_conn_limit = PANEL_APP_CONN_LIMIT,
-            panel_app_max_body = PANEL_APP_MAX_BODY,
-            panel_app_body_timeout = PANEL_APP_BODY_TIMEOUT,
-        )
-        config_parts.insert(1, listener_block)
-
-        # Add ACLS
-        config_parts.append('\n' .join(config_acls))
-        # Add LetsEncrypt Backend
-        letsencrypt_backend = template_env.get_template('hap_letsencrypt_backend.tpl').render()
-        config_parts.append(letsencrypt_backend)
-
-        # Add Security Tables
-        try:
-            security_tables = template_env.get_template('hap_security_tables.tpl').render(
-                xmlrpc_window = xmlrpc_window)
-            config_parts.append(security_tables)
+            config_acls.append(domain_acl)
+            routed_hosts.append(domain['domain'].strip())
+            routed_keys.add(routed_key(domain))
+            logger.debug(f"Added ACL for domain: {domain['domain']}")
         except Exception as e:
-            logger.warning(f"Security tables template not found: {e}")
+            logger.error(f"Error generating domain ACL for {domain['domain']}: {e}")
+            continue
 
-        # Add Default Backend
+    # Second pass: wildcard domain ACLs (lower priority - evaluated after exact matches)
+    for domain in wildcard_domains:
+        if not domain['backend_name']:
+            # See note above — INFO, not WARNING; expected for cert/management-only domains.
+            logger.info(f"Skipping wildcard domain {domain['domain']} - no proxy backend (cert/management-only)")
+            continue
+
+        if routed_key(domain) in routed_keys:
+            logger.warning(f"Skipping duplicate of an already routed wildcard: {domain['domain']!r}")
+            not_routed(domain, 'duplicate of an already routed name')
+            continue
+
+        if not generate_backend_for_domain(domain):
+            unbuilt_wildcards.append('.' + domain['domain'].removeprefix('*.'))
+            continue
+
         try:
-            default_backend = template_env.get_template('hap_default_backend.tpl').render()
-            config_parts.append(default_backend)
+            # Strip *. prefix to get base domain for hdr_end matching
+            base_domain = domain['domain'].strip()
+            if base_domain.startswith('*.'):
+                base_domain = base_domain[2:]
+
+            domain_acl = template_env.get_template('hap_wildcard_acl.tpl').render(
+                domain=domain['domain'].strip(),
+                name=domain['backend_name'].strip(),
+                base_domain=base_domain
+            )
+            config_acls.append(domain_acl)
+            routed_wildcards.append('.' + base_domain)
+            routed_keys.add(routed_key(domain))
+            logger.debug(f"Added wildcard ACL for domain: {domain['domain']}")
         except Exception as e:
-            logger.error(f"Error generating default backend: {e}")
-            # Fallback to a simple default backend
-            fallback_backend = '''# Default backend for unmatched domains
+            logger.error(f"Error generating wildcard ACL for {domain['domain']}: {e}")
+            continue
+
+    # A domain with no backend must not fall through to a wildcard covering it.
+    unbuilt_exact, unbuilt_suffixes = wildcard_shadowed_hosts(
+        unbuilt_hosts, unbuilt_wildcards, routed_hosts, routed_wildcards)
+    if unbuilt_exact or unbuilt_suffixes:
+        config_acls.insert(0, "    use_backend default-backend if unbuilt_host\n")
+
+    # A real site on that name wins over the panel app route.
+    panel_app = panel_app_route()
+    if panel_app and panel_app['host'] in {
+            h.strip().lower() for h in routed_hosts + unbuilt_hosts}:
+        logger.error(f"Panel app route NOT rendered: {panel_app['host']} is a "
+                     "routed site on this edge")
+        panel_app = None
+
+    # Add Listener Block
+    listener_block = template_env.get_template('hap_listener.tpl').render(
+        crt_path = SSL_CERTS_DIR,
+        coraza_spoe_backend = coraza_spoe_backend,
+        suspension_enabled = suspension_enabled,
+        default_splash = default_splash,
+        http3_disabled = http3_disabled,
+        bridge_gateways = bridge_gateways(),
+        is_local_networks = is_local_networks(),
+        xmlrpc_limit = xmlrpc_limit,
+        xmlrpc_exempt = xmlrpc_exempt,
+        unbuilt_exact = unbuilt_exact,
+        unbuilt_suffixes = unbuilt_suffixes,
+        panel_app = panel_app,
+        panel_app_rate_limit = PANEL_APP_RATE_LIMIT,
+        panel_app_conn_limit = PANEL_APP_CONN_LIMIT,
+        panel_app_max_body = PANEL_APP_MAX_BODY,
+        panel_app_body_timeout = PANEL_APP_BODY_TIMEOUT,
+    )
+    config_parts.insert(1, listener_block)
+
+    # Add ACLS
+    config_parts.append('\n' .join(config_acls))
+    # Add LetsEncrypt Backend
+    letsencrypt_backend = template_env.get_template('hap_letsencrypt_backend.tpl').render()
+    config_parts.append(letsencrypt_backend)
+
+    # Add Security Tables
+    try:
+        security_tables = template_env.get_template('hap_security_tables.tpl').render(
+            xmlrpc_window = xmlrpc_window)
+        config_parts.append(security_tables)
+    except Exception as e:
+        logger.warning(f"Security tables template not found: {e}")
+
+    # Add Default Backend
+    try:
+        default_backend = template_env.get_template('hap_default_backend.tpl').render()
+        config_parts.append(default_backend)
+    except Exception as e:
+        logger.error(f"Error generating default backend: {e}")
+        # Fallback to a simple default backend
+        fallback_backend = '''# Default backend for unmatched domains
 backend default-backend
     mode http
     option http-server-close
     server default-page 127.0.0.1:8080'''
-            config_parts.append(fallback_backend)
-        if panel_app:
-            config_parts.append(template_env.get_template(
-                'hap_panel_app_backend.tpl').render(
-                    panel_app=panel_app,
-                    maxconn=PANEL_APP_SERVER_MAXCONN,
-                    maxqueue=PANEL_APP_SERVER_MAXQUEUE) + '\n')
-        # Add Backends
-        config_parts.append('\n' .join(config_backends) + '\n')
+        config_parts.append(fallback_backend)
+    if panel_app:
+        config_parts.append(template_env.get_template(
+            'hap_panel_app_backend.tpl').render(
+                panel_app=panel_app,
+                maxconn=PANEL_APP_SERVER_MAXCONN,
+                maxqueue=PANEL_APP_SERVER_MAXQUEUE) + '\n')
+    # Add Backends
+    config_parts.append('\n' .join(config_backends) + '\n')
 
-        # Coraza WAF backend + SPOE engine config file (only when env var set).
-        # Writing /etc/haproxy/coraza-spoe.cfg here keeps it in sync with the
-        # filter line that hap_listener.tpl just rendered into the frontend.
-        # Explicit trailing '\n' because this is now the LAST config_part —
-        # HAProxy fails parse with "Missing LF on last line" otherwise.
-        if coraza_spoe_backend:
-            coraza_backend_block = template_env.get_template(
-                'hap_coraza_spoa_backend.tpl'
-            ).render(agent_target=coraza_spoe_backend)
-            config_parts.append(coraza_backend_block + '\n')
+    # Coraza WAF backend + SPOE engine config file (only when env var set).
+    # Writing /etc/haproxy/coraza-spoe.cfg here keeps it in sync with the
+    # filter line that hap_listener.tpl just rendered into the frontend.
+    # Explicit trailing '\n' because this is now the LAST config_part —
+    # HAProxy fails parse with "Missing LF on last line" otherwise.
+    if coraza_spoe_backend:
+        coraza_backend_block = template_env.get_template(
+            'hap_coraza_spoa_backend.tpl'
+        ).render(agent_target=coraza_spoe_backend)
+        config_parts.append(coraza_backend_block + '\n')
 
-            coraza_spoe_cfg = template_env.get_template(
-                'hap_coraza_spoe_engine.tpl'
-            ).render()
-            # HAProxy also rejects this file without a trailing LF
-            # ("Missing LF on last line"). Belt-and-suspenders — even if the
-            # template ends with a newline, Jinja2 can trim it depending on
-            # how the file was authored.
-            if not coraza_spoe_cfg.endswith('\n'):
-                coraza_spoe_cfg += '\n'
-            write_config_atomically(CORAZA_SPOE_CONFIG_PATH, coraza_spoe_cfg)
-            logger.info(f"Coraza SPOE engine config written to "
-                        f"{CORAZA_SPOE_CONFIG_PATH} "
-                        f"(SPOA target: {coraza_spoe_backend})")
+        coraza_spoe_cfg = template_env.get_template(
+            'hap_coraza_spoe_engine.tpl'
+        ).render()
+        # HAProxy also rejects this file without a trailing LF
+        # ("Missing LF on last line"). Belt-and-suspenders — even if the
+        # template ends with a newline, Jinja2 can trim it depending on
+        # how the file was authored.
+        if not coraza_spoe_cfg.endswith('\n'):
+            coraza_spoe_cfg += '\n'
+        files[CORAZA_SPOE_CONFIG_PATH] = coraza_spoe_cfg
+    # Routed-host lists for the default splash, from the same rows as the
+    # routing ACLs above, so haproxy.cfg and the lists are one generation.
+    files[ROUTED_HOSTS_PATH] = render_routed_list(routed_hosts)
+    files[ROUTED_WILDCARDS_PATH] = render_routed_list(routed_wildcards)
+    entries, skipped_ips = split_blocked_entries(blocked_ips)
+    files[BLOCKED_IPS_MAP_PATH] = blocked_ips_map_content(entries)
 
-        # Routed-host lists for the default splash. Written on every render
-        # (also with the splash off, so turning it on later never meets a
-        # missing `-f` file, which is FATAL). Same render, same rows as the
-        # routing ACLs above, and in the rollback set, so the loaded
-        # haproxy.cfg and these lists always come from one generation.
-        write_config_atomically(ROUTED_HOSTS_PATH, render_routed_list(routed_hosts))
-        write_config_atomically(ROUTED_WILDCARDS_PATH, render_routed_list(routed_wildcards))
+    return {
+        'config': '\n'.join(config_parts),
+        'files': files,
+        'domain_ids': {d['domain']: d['domain_id'] for d in domains},
+        'problems': problems,
+        'skipped_ips': skipped_ips,
+        'panel_app': panel_app,
+    }
 
-        config_content = '\n'.join(config_parts)
-        logger.debug("Generated HAProxy configuration")
+def generate_config():
+    try:
+        with config_lock(required=False):
+            # Snapshot the last-known-good config BEFORE anything below touches a
+            # file in /etc/haproxy. Everything this function writes (haproxy.cfg,
+            # blocked_ips.map, coraza-spoe.cfg) is validated as one set by
+            # `haproxy -c`, so the rollback point has to predate the first of
+            # them - see create_backup().
+            backup_ok, backup_status = create_backup()
+            if not backup_ok:
+                # Could not even attempt a snapshot (I/O error). Writing a new
+                # config now would leave us with no way back, so refuse.
+                raise Exception(
+                    "Refusing to regenerate config: failed to back up the current "
+                    "configuration, so a failed change could not be rolled back"
+                )
+            with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+                conn.row_factory = sqlite3.Row
+                plan = build_config(conn.cursor())
+            panel_app = plan['panel_app']
 
-        # Write new configuration to file (atomically - a truncated haproxy.cfg
-        # is as fatal as an invalid one). The rollback point was taken above,
-        # before this write.
-        # With the panel app route the config holds its secret: root only. The
-        # atomic writer keeps the mode of the file it replaces, and the backup
-        # copies keep it too.
-        if panel_app:
-            make_config_private()
-        write_config_atomically(HAPROXY_CONFIG_PATH, config_content)
-        if panel_app:
-            os.chmod(HAPROXY_CONFIG_PATH, 0o600)
+            # The map through its own writer. promote_backup=False: the
+            # rollback snapshot was taken above and this map is part of the
+            # not-yet-validated change.
+            update_blocked_ips_map(promote_backup=False)
+            for path, content in plan['files'].items():
+                if path != BLOCKED_IPS_MAP_PATH:
+                    write_config_atomically(path, content)
 
-        # Use safe reload with validation and rollback
-        success, message = reload_haproxy_safely(backup_status=backup_status)
-        if success:
-            if not panel_app:
-                restore_config_mode()
-            logger.info("Configuration generated and HAProxy reloaded safely")
-            log_operation('generate_config', True, 'Configuration generated and HAProxy reloaded safely')
-        else:
-            error_msg = f"Safe reload failed: {message}"
-            logger.error(error_msg)
-            log_operation('generate_config', False, error_msg)
-            raise Exception(error_msg)
+            # With the panel app route the config holds its secret: root only.
+            # The atomic writer keeps the mode of the file it replaces, and the
+            # backup copies keep it too.
+            if panel_app:
+                make_config_private()
+            write_config_atomically(HAPROXY_CONFIG_PATH, plan['config'])
+            if panel_app:
+                os.chmod(HAPROXY_CONFIG_PATH, 0o600)
+
+            # Use safe reload with validation and rollback
+            success, message = reload_haproxy_safely(backup_status=backup_status)
+            if success:
+                if not panel_app:
+                    restore_config_mode()
+                logger.info("Configuration generated and HAProxy reloaded safely")
+                log_operation('generate_config', True, 'Configuration generated and HAProxy reloaded safely')
+            else:
+                error_msg = f"Safe reload failed: {message}"
+                logger.error(error_msg)
+                log_operation('generate_config', False, error_msg)
+                raise Exception(error_msg)
     except Exception as e:
         error_msg = f"Error generating config: {e}"
         logger.error(error_msg)
@@ -4512,6 +4583,157 @@ backend default-backend
         import traceback
         traceback.print_exc()
         raise
+
+# ---------------------------------------------------------------------------
+# Check a new backend before it is stored
+#
+# A value can pass input validation and still be rejected by HAProxy (a
+# misspelled server keyword). Stored, it fails every later change. So POST
+# /api/domain, the one write that brings such values in, is applied to an
+# in-memory copy of the database and checked with `haproxy -c` first.
+#
+# This only ever refuses a new change. Publishing and start-up do not use it:
+# they write and roll back exactly as before, and nothing is ever left out of
+# or added to the config to make it pass.
+# ---------------------------------------------------------------------------
+class ConfigError(Exception):
+    """A change refused with nothing stored."""
+    status = 500
+
+
+class ConfigRejectedChange(ConfigError):
+    status = 400
+
+
+class ConfigBusy(ConfigError):
+    status = 503
+
+
+CONFIG_LOCK_PATH = (os.environ.get('HAPROXY_CONFIG_LOCK')
+                    or ('/run/haproxy-config.lock' if os.access('/run', os.W_OK)
+                        else '/tmp/haproxy-config.lock'))
+# Below the panel's 30 s request timeout, so a queued change is refused before
+# its caller has given up on it.
+CONFIG_LOCK_WAIT = 15
+_CONFIG_THREAD_LOCK = threading.RLock()
+_config_lock_depth = threading.local()
+
+
+@contextlib.contextmanager
+def config_lock(required=True):
+    """Re-entrant in one thread; exclusive across threads and processes.
+
+    required=False (publishing what is already stored): after the wait, carry
+    on unserialised instead of failing.
+    """
+    deadline = time.monotonic() + CONFIG_LOCK_WAIT
+    fh, held, locked = None, False, False
+    try:
+        held = _CONFIG_THREAD_LOCK.acquire(timeout=CONFIG_LOCK_WAIT)
+        locked = held
+        depth = getattr(_config_lock_depth, 'value', 0)
+        if held and not depth:
+            try:
+                fd = os.open(CONFIG_LOCK_PATH,
+                             os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+                fh = os.fdopen(fd, 'r+')
+            except OSError as e:
+                logger.warning("Config lock file %s unavailable (%s): changes are only "
+                               "serialized within this process", CONFIG_LOCK_PATH, e)
+            while fh is not None:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        locked = False
+                        break
+                    time.sleep(0.05)
+        if not locked:
+            if required:
+                raise ConfigBusy('another configuration change is still running; '
+                                 'nothing was changed')
+            logger.warning("Publishing without the config lock: held too long")
+        _config_lock_depth.value = depth + (1 if locked else 0)
+        try:
+            yield
+        finally:
+            _config_lock_depth.value = depth
+    finally:
+        if fh is not None:
+            fh.close()  # releases the flock
+        if held:
+            _CONFIG_THREAD_LOCK.release()
+
+
+def check_candidate(plan):
+    """`haproxy -c` on a private copy of the config set. Returns (ok, message).
+
+    Raises ConfigError if the check could not be run.
+    """
+    with tempfile.TemporaryDirectory(prefix='haproxy-candidate-') as tmp:
+        text = plan['config']
+        for live_path, content in plan['files'].items():
+            name = os.path.basename(live_path)
+            copy = os.path.join(tmp, name)
+            with open(copy, 'w') as fh:
+                fh.write(content)
+            for reference in {live_path, '/etc/haproxy/' + name}:
+                text = text.replace(reference, copy)
+        config_path = os.path.join(tmp, 'haproxy.cfg')
+        with open(config_path, 'w') as fh:
+            fh.write(text)
+        status, message = validate_config_file(config_path)
+        if status == 'valid':
+            return True, ''
+        if status != 'invalid':
+            raise ConfigError(f'the configuration could not be checked, nothing was changed: {message}')
+        alerts = [re.sub(r'^.*?\[ALERT\]\s*(\(\d+\)\s*)?:?\s*', '', line)
+                  for line in message.splitlines() if '[ALERT]' in line]
+        message = ' | '.join(alerts) or message
+        return False, message.replace(config_path, 'haproxy.cfg').replace(tmp, '/etc/haproxy')[:600]
+
+
+def _change_is_at_fault(changed, plan, domain):
+    """The candidate failed: is it this change, or what was already there?
+
+    True if the database passes without the change, or the changed domain
+    fails on its own where no domain at all passes.
+    """
+    with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+        conn.row_factory = sqlite3.Row
+        if check_candidate(build_config(conn.cursor()))[0]:
+            return True
+    others = set(plan['domain_ids'].values()) - {plan['domain_ids'].get(domain)}
+    everything = set(plan['domain_ids'].values())
+    return (not check_candidate(build_config(changed, leave_out=others))[0]
+            and check_candidate(build_config(changed, leave_out=everything))[0])
+
+
+def commit_change(apply, domain):
+    """Store and publish a change to one domain, unless it is what HAProxy rejects.
+
+    apply(cursor) makes the change and is run twice: on a scratch copy for the
+    check, then on the database. If the configuration already fails without the
+    change, it is stored and published as before, so that rows can still be
+    corrected one at a time.
+    """
+    with config_lock():
+        with contextlib.closing(sqlite3.connect(':memory:')) as scratch:
+            with contextlib.closing(sqlite3.connect(DB_FILE)) as live:
+                live.backup(scratch)
+            apply(scratch.cursor())
+            scratch.row_factory = sqlite3.Row
+            plan = build_config(scratch.cursor())
+            ok, message = check_candidate(plan)
+            if not ok and _change_is_at_fault(scratch.cursor(), plan, domain):
+                raise ConfigRejectedChange(
+                    f'HAProxy rejects the configuration with this change, nothing was changed: {message}')
+        with sqlite3.connect(DB_FILE) as conn:
+            result = apply(conn.cursor())
+        generate_config()
+        return result
+
 
 # ---------------------------------------------------------------------------
 # Config backup / rollback
@@ -5042,7 +5264,7 @@ def update_blocked_ips_map(promote_backup=True):
         # this module's backup ordering exists to prevent, on a different file.
         write_config_atomically(
             BLOCKED_IPS_MAP_PATH,
-            ''.join(f"{ip} 1\n" for ip in blocked_ips)
+            blocked_ips_map_content(blocked_ips)
         )
 
         if promote_backup:
