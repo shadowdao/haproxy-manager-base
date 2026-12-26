@@ -1069,6 +1069,35 @@ class Live(Rendered):
         self.others_still_served()   # small requests are not counted
         self.assertEqual(sorted(conn.wait(4, 20)), [408] * 3 + [503])
 
+    def test_blocked_address_takes_no_large_buffer_slot(self):
+        self.patch(PANEL_APP_LARGE_LIMIT=3, PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''}, blocked=['127.0.0.2'])
+        self.attack(sent=20000, length=60000, streams=4)     # from 127.0.0.2
+        time.sleep(1)
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000,
+                                  source='127.0.0.6')[0], 401)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_body_and_large_headers_together(self):
+        # Bodies just under one buffer, pushed over it by the headers.
+        self.start()
+        for size in (9000, 12000, 12288, 13000):
+            for padding in (100, 3000, 5000, 9000):
+                with self.subTest(body=size, headers=padding):
+                    body = b'x' * size
+                    self.assertEqual(self.req('/mcp', 'POST', body=body,
+                                              headers=[('X-Pad', 'h' * padding)])[0], 401)
+                    self.assertEqual(self.seen[-1]['body'], body)
+
+    def test_no_large_buffer_means_refused_not_truncated(self):
+        # As when a large buffer cannot be allocated: wait-for-body returns
+        # with a full regular buffer, and only the length check is left.
+        render = self.render
+        self.render = lambda: render().replace(' use-large-buffer', '')
+        self.start()
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 40000)[0], 413)
+        self.assertEqual(self.seen, [])
+
     def test_slow_but_complete_body_is_forwarded_whole(self):
         self.start()
         sock = self.hold('127.0.0.2')  # a complete one first, for comparison

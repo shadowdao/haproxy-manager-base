@@ -823,11 +823,22 @@ frontend web
     acl panel_app_cl_short req.fhdr(content-length) -m reg ^0*[0-9]{1,5}$
     http-request deny deny_status 413 if panel_app_req { req.hdr_cnt(content-length) gt 0 } !panel_app_cl_short
     http-request deny deny_status 413 if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body }} }
+    # Blocked and suspended keep precedence: their use_backend above comes
+    # first. They leave HERE, after the limits and length checks and before
+    # anything waits for a body or takes a large-buffer slot.
+    http-request allow if panel_app_req is_blocked_ip
+{%- if suspension_enabled %}
+    http-request allow if panel_app_req is_suspended_domain
+{%- endif %}
     # Large bodies in flight: a few per client (IPv4 address / IPv6 /64), and a
     # total (its key is the IPv6 discard prefix, which no client has). Only a
     # request counted here gets a large buffer, and less time to fill it.
     # sc0 is free: route requests are not in the global table.
-    acl panel_app_big req.hdr_val(content-length) gt {{ panel_app_max_body_unsized }}
+    # "Large" is what one regular buffer cannot hold: the body alone, or the
+    # body together with the URL and headers as received.
+    http-request set-var(txn.panel_big) bool(true) if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body_unsized }} }
+    http-request set-var(txn.panel_big) bool(true) if panel_app_req { req.hdr_val(content-length) gt 0 } { req.hdr_val(content-length),add(txn.panel_head) gt {{ panel_app_max_body_unsized + 512 }} }
+    acl panel_app_big var(txn.panel_big) -m found
     http-request track-sc0 var(txn.panel_key) table edge-panel-app-large if panel_app_req !panel_app_browser panel_app_big
     http-request deny deny_status 429 if panel_app_req !panel_app_browser panel_app_big { sc_conn_cur(0) gt {{ panel_app_large_per_client }} } !is_local !is_trusted_ip
     http-request track-sc2 str(100::) table edge-panel-app if panel_app_req !panel_app_browser panel_app_big
@@ -839,11 +850,6 @@ frontend web
     http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser panel_app_sized
     http-request deny deny_status 413 if panel_app_req { var(txn.panel_body) -m found } !{ req.body_len,sub(txn.panel_body) eq 0 }
     http-request deny deny_status 413 if panel_app_req !panel_app_browser !{ var(txn.panel_body) -m found } !{ req.body_len,add(txn.panel_head) lt {{ panel_app_max_body_unsized + 512 }} }
-    # Blocked and suspended keep precedence: their use_backend above comes first.
-    http-request allow if panel_app_req is_blocked_ip
-{%- if suspension_enabled %}
-    http-request allow if panel_app_req is_suspended_domain
-{%- endif %}
     http-request return status 404 content-type "text/html; charset=utf-8" hdr cache-control "no-store" hdr x-robots-tag "noindex, nofollow, noarchive" hdr x-content-type-options "nosniff" file /haproxy/errors/default-splash.html if panel_app_req !{ ssl_fc }
     # Approval happens on the panel itself: send the browser there.
     http-request redirect code 302 location https://{{ panel_app.host }}:8443%[pathq] if panel_app_req panel_app_browser

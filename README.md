@@ -14,7 +14,7 @@ docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/e
 
 ## Custom Templates
 
-**Upgrading to HAProxy 3.4 (2026.12.12):** check your templates first, see
+**Upgrading to HAProxy 3.4 (2026.12.13):** check your templates first, see
 [docs/upgrade-haproxy-3.4.md](docs/upgrade-haproxy-3.4.md).
 
 A domain's `template_override` names a backend template, without the `.tpl`

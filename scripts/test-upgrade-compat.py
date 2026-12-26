@@ -192,6 +192,16 @@ class OldWorkers(unittest.TestCase):
         return [l.strip() for l in out.splitlines()
                 if l.strip().startswith('mworker-max-reloads')]
 
+    def test_global_defaults_pinned(self):
+        # 3.3/3.4 changed these; nothing observable in a test container tells
+        # whether the line is there, so the rendered text is pinned.
+        out = harness.hm.template_env.get_template('hap_header.tpl').render(
+            cluster_secret=None, syslog_target='/log.sock', coraza_spoe_backend=None)
+        lines = [l.strip() for l in out.split('\ndefaults')[0].splitlines()]
+        for line in ('dns-accept-family ipv4,ipv6', 'cpu-policy first-usable-node',
+                     'max-threads-per-group 64'):
+            self.assertIn(line, lines)
+
     def test_bounded_by_default_and_settable(self):
         self.assertEqual(self.rendered(), ['mworker-max-reloads 30'])
         self.assertEqual(self.rendered(max_reloads=None), ['mworker-max-reloads 30'])

@@ -1,4 +1,4 @@
-# Upgrading to HAProxy 3.4 (image 2026.12.12)
+# Upgrading to HAProxy 3.4 (image 2026.12.13)
 
 The image moves from HAProxy 3.2 LTS to 3.4 LTS. Merging to `main` moves
 `:latest`, so a host that pulls `:latest` gets this at its next recreate. **Pin
@@ -26,9 +26,12 @@ checks below.**
    | `no-quic` in `global` | `tune.quic.listen off` |
    | a `program` section | removed, run the program outside HAProxy |
    | `http-send-name-header host` (also `connection`, `content-length`, `transfer-encoding`) | another header name |
+   | a named `defaults` section called like a `frontend` or `backend` | rename it |
+   | two servers with one name in a backend, even with different `id`s (without `id`s 3.2 refused this too) | rename one |
+   | `tune.quic.frontend.conn-tx-buffers.limit` | remove it |
 
-   `dispatch`, `option transparent` and the `master-worker` keyword still work
-   but warn; they are due to be removed. From the 3.3/3.4 documentation, not
+   `dispatch`, `option transparent`, the `master-worker` keyword and several other
+   `tune.quic.*` names still work but warn; they are due to be removed. From the 3.3/3.4 documentation, not
    tried here: a `disabled` backend is now skipped by `use_backend` /
    `default_backend` (rules go on to the next one), native `mailers` are gone,
    and `jwt_verify` / `jwt_decrypt` are stricter.
