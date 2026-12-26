@@ -570,6 +570,56 @@ IP (so it works behind a trusted proxy). It is not refreshed automatically:
 if you list a third party's ranges (for example Jetpack's), update them
 yourself. Removing a file and regenerating restores the default.
 
+## Panel app route (opt-in, control-panel hosts)
+
+Off unless `/etc/haproxy/panel-app-route.json` exists (owned by root, mode 0600;
+the control panel writes it). Without it the generated config does not change.
+
+```json
+{"version":1,"host":"panel.example.net","upstream":"172.18.0.1:8443","secret":"<64 hex>"}
+```
+
+For that exact host (case and port ignored), then `GET /api/regenerate`:
+
+| Request | Answer |
+|---|---|
+| HTTPS `/mcp`, `/.well-known/oauth-protected-resource[/mcp]`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token`, `/oauth/revoke` | proxied to `upstream` over TLS; the certificate must verify for `host` (system CA store) |
+| HTTPS `GET /oauth/authorize`, `/oauth/code` | 302 to `https://<host>:8443`, same path and query |
+| the same requests over plain HTTP | 404 |
+| anything else | unchanged |
+
+- The panel receives `X-WHP-Edge-Auth: <secret>` and `X-WHP-Edge-Client-IP`: the TCP
+  source, or `CF-Connecting-IP` from a Cloudflare peer. `Cookie`, `X-WHP-*`,
+  `X-Forwarded-*`, `Forwarded` and `X-Real-IP` sent by the client are removed.
+- Never sent to the WAF, and a wildcard site covering `host` does not get them.
+- Blocked addresses and suspended hosts are not forwarded (usual page, or 429
+  over the limits below).
+- Not counted by the global per-address limits. Own limits per client (IPv4
+  address / IPv6 /64): 3000 requests per 60 s and 16 at a time (429).
+- At most 56 connections to the panel in total (64 more may wait 5 s, then
+  503): the panel allows 64 from the edge's one address.
+- `multipart/*` request bodies are refused (400).
+- The body is buffered whole before the panel is contacted: at most 12 KB (413;
+  less if the URL and headers are unusually large) and within 10 s (408). A
+  stalled upload never reaches the panel.
+- Only `GET`, `HEAD`, `POST`, `DELETE` and `OPTIONS` are passed on; any other
+  method on the proxied paths gets 405.
+- With the WAF on, `option http-buffer-request` waits first: a stalled upload
+  smaller than the buffer gets its 408 only after 30 s (`timeout
+  http-request`, shared by every site), and is not counted in the 16 until
+  then. It still never reaches the panel.
+- During a graceful reload the old and new HAProxy processes each have their
+  own limits, so the panel can briefly see more than 56 connections.
+- `X-WHP-Route-Probe` is passed to the panel and its `X-WHP-Route-Proof` answer
+  back (the panel's turn-on check).
+- No access-log line for `/oauth/authorize` and `/oauth/code` requests that
+  carry a query string.
+- Not rendered if `host` is a routed site, or if the file is invalid (logged).
+- While rendered, `haproxy.cfg` is mode 0600 (it contains the secret). After the
+  route is turned off and a reload has succeeded, so that neither it nor its
+  backup holds the secret, the earlier mode comes back.
+- `GET /api/capabilities` lists `panel-app-route`.
+
 ## Default Splash (unrouted hosts)
 
 Since 2026.11.1 (404-everywhere + robots since 2026.11.2), any request whose Host is **not routed to a site** -- the
