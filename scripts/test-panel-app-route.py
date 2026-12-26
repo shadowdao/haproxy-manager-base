@@ -332,8 +332,12 @@ def recorder(seen, name, held=None, release=None):
                 self.close_connection = True
                 return
             length = int(self.headers.get('content-length') or 0)
-            seen.append({'method': self.command, 'path': self.path,
-                         'headers': self.headers, 'body': self.rfile.read(length)})
+            # Recorded as soon as the headers are in: a request forwarded with
+            # a body that never completes must still show in `seen`.
+            entry = {'method': self.command, 'path': self.path,
+                     'headers': self.headers, 'body': None}
+            seen.append(entry)
+            entry['body'] = self.rfile.read(length)
             body = name.encode()
             self.send_response(401 if self.path == '/mcp' else 200)
             # Like the panel: the turn-on probe is answered only with the proof.

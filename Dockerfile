@@ -190,12 +190,13 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-body-inspection.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-client-abort.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-upgrade-compat.py \
  && python3 /haproxy/scripts/test-gunicorn-socket-timeouts.py \
  && python3 /haproxy/scripts/test-gunicorn-access-logging.py \
  && python3 /haproxy/scripts/validate-rendered-config.py
 # No core dump may ship: deleting one in a LATER layer would leave it in the
 # layer that wrote it, so fail here and fix whatever crashed.
-RUN if ls /haproxy/core* >/dev/null 2>&1; then echo "FATAL: core dump(s) in /haproxy:" >&2; ls -l /haproxy/core* >&2; exit 1; fi
+RUN python3 /haproxy/scripts/check-no-core-dumps.py /
 # Create log directories
 RUN mkdir -p /var/log/haproxy && touch /var/log/haproxy-manager.log /var/log/haproxy-manager-errors.log
 RUN chmod 755 /var/log/haproxy-manager.log /var/log/haproxy-manager-errors.log

@@ -135,6 +135,17 @@ global
     tune.h2.fe.max-total-streams 2000
     tune.h2.fe.glitches-threshold 50
 
+    # --- Keep 3.2 behaviour where 3.3/3.4 changed a global default ----------
+    # 3.3+ kills a worker that has survived 50 reloads (no limit before). Every
+    # API change reloads, so long WebSocket / SSE streams on old workers would
+    # be cut.
+    mworker-max-reloads 2147483647
+    # 3.3 made DNS IPv6 depend on a route being proven; accept both as before.
+    dns-accept-family ipv4,ipv6
+    # 3.4 changed the CPU policy and split threads into groups of 16.
+    cpu-policy first-usable-node
+    max-threads-per-group 64
+
     # Stats persistence for zero-downtime reloads
     stats-file /var/lib/haproxy/stats.dat
 {%- if coraza_spoe_backend %}
