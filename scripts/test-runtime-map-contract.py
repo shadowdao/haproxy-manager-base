@@ -199,7 +199,8 @@ class CommandsAreWellFormed(unittest.TestCase):
         def send(command, socket_path, timeout):
             if 'get map' in command:
                 return GET_NOT_FOUND if not left[0] else GET_FOUND
-            self.assertEqual(command, '@1 del map %s %s' % (MAP, IP))
+            # after `Key not found.` haproxy_cli also tries the bare form
+            self.assertEqual(command.replace('@1 ', ''), 'del map %s %s' % (MAP, IP))
             if not left[0]:
                 return KEY_NOT_FOUND
             left[0] -= 1
