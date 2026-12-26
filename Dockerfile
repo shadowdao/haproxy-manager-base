@@ -181,7 +181,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-hapctl.py \
  && python3 /haproxy/scripts/test-cert-write-safety.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
- && python3 /haproxy/scripts/test-waf-body-inspection.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-body-inspection.py \
  && python3 /haproxy/scripts/test-gunicorn-socket-timeouts.py \
  && python3 /haproxy/scripts/test-gunicorn-access-logging.py \
  && python3 /haproxy/scripts/validate-rendered-config.py

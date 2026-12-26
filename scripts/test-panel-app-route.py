@@ -995,6 +995,53 @@ class Live(Rendered):
         self.assertEqual(post(b'x' * 12000, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 413)
         self.assertEqual(len(self.seen), 1)
 
+    def test_content_length_cannot_wrap(self):
+        # req.hdr_val is signed 32-bit: 2^32+5 reads as 5. No WAF here, so
+        # the route's rules answer as soon as the headers are in.
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+        ctx.check_hostname = False
+        for length in ('4294967301', '0004294967301', '4294967296', '2147483648',
+                       '18446744073709551615', '100000'):
+            with self.subTest(length=length):
+                sock = ctx.wrap_socket(socket.create_connection(
+                    ('127.0.0.1', self.https_port), 8), server_hostname=HOST)
+                self.socks.append(sock)
+                sock.sendall(('POST /mcp HTTP/1.1\r\nHost: %s\r\nContent-Length: %s\r\n'
+                              '\r\nhello' % (HOST, length)).encode())
+                sock.settimeout(4)
+                self.assertEqual(sock.recv(12), b'HTTP/1.1 413')
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.held, [])
+
+    def test_content_length_cannot_wrap_on_http2(self):
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=100, length=4294967301, streams=3)
+        self.assertEqual(conn.wait(3, 4), [413] * 3)
+        self.others_still_served()
+
+    def test_unfinished_body_with_a_wrapped_length_stays_at_the_edge(self):
+        # The full shape: exactly as much body in the first buffer as the
+        # wrapped number says, so "all of it is here" was true. Which k
+        # matches depends on the buffer, so try a range.
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+        ctx.check_hostname = False
+        for k in range(10400, 9600, -1):
+            sock = ctx.wrap_socket(socket.create_connection(
+                ('127.0.0.1', self.https_port), 8), server_hostname=HOST)
+            sock.sendall(('POST /oauth/register HTTP/1.1\r\nHost: %s\r\nX-Pad: %s\r\n'
+                          'Content-Length: %d\r\n\r\n' % (HOST, 'p' * 5000, 2 ** 32 + k)
+                          ).encode() + b'a' * 20000)
+            sock.settimeout(0.2)
+            try:
+                answer = sock.recv(12)
+            except OSError:
+                answer = b''
+            sock.close()
+            self.assertEqual(self.held + self.seen, [], 'reached the panel, k=%d' % k)
+            self.assertEqual(answer, b'HTTP/1.1 413', k)
+
     def test_slow_but_complete_body_is_forwarded_whole(self):
         self.start()
         sock = self.hold('127.0.0.2')  # a complete one first, for comparison

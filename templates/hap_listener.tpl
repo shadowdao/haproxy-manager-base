@@ -814,6 +814,11 @@ frontend web
     # at the end of the body or with a full buffer, so anything well below a
     # buffer is complete -- counting the URL and headers as received
     # (txn.panel_head, above), or a long query fills the buffer unnoticed.
+    # req.hdr_val() is a signed 32-bit number, so a Content-Length of 2^32+5
+    # reads as 5 and passed the size rules here. So first the TEXT: at most
+    # five digits after any zeros, or refused.
+    acl panel_app_cl_short req.fhdr(content-length) -m reg ^0*[0-9]{1,5}$
+    http-request deny deny_status 413 if panel_app_req { req.hdr_cnt(content-length) gt 0 } !panel_app_cl_short
     http-request deny deny_status 413 if panel_app_req { req.hdr_val(content-length) gt {{ panel_app_max_body }} }
     http-request wait-for-body time {{ panel_app_body_timeout }} if panel_app_req !panel_app_browser
     http-request set-var(txn.panel_body) req.hdr_val(content-length) if panel_app_req !panel_app_browser { req.hdr_cnt(content-length) eq 1 }
@@ -980,6 +985,11 @@ frontend web
     http-request set-var(txn.waf_hdrs_len) req.hdrs,length if !{ var(txn.waf_body_size) -m found } { req.body_len gt 0 }
     http-request set-var(txn.waf_body) str(complete) if { var(txn.waf_hdrs_len) -m found } { req.body_len,add(txn.waf_hdrs_len) lt 12288 }
     http-request set-var(txn.waf_body) str(partial) if !{ var(txn.waf_body_size) -m found } { req.body_len gt 0 } !{ var(txn.waf_body) -m found }
+    # req.hdr_val() above is a signed 32-bit number: a Content-Length of
+    # 2^32+k reads as k, so a body cut after k bytes looked complete, and
+    # rules that relax for a `complete` body applied to it. A length of more
+    # than nine digits never fits a buffer: partial, whatever was counted.
+    http-request set-var(txn.waf_body) str(partial) if { req.hdr_cnt(content-length) gt 0 } !{ req.fhdr(content-length) -m reg ^0*[0-9]{1,9}$ }
     http-request set-header X-WHP-WAF-Body %[var(txn.waf_body)] if { var(txn.waf_body) -m found }
 
     http-request send-spoe-group coraza coraza-req

@@ -33,8 +33,12 @@ Running
 import logging
 import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 MODULE_DIR = os.path.abspath(
@@ -389,6 +393,64 @@ class CorazaBodyLimits(unittest.TestCase):
         for name in ('SecRequestBodyLimit ', 'SecRequestBodyJsonDepthLimit '):
             lim = [i for i, l in enumerate(self.cfg) if l.startswith(name)][0]
             self.assertLess(inc, lim, f'the recommended file would override {name.strip()}')
+
+
+HAPROXY = shutil.which('haproxy')
+
+
+@unittest.skipUnless(HAPROXY or os.environ.get('REQUIRE_REAL_HAPROXY') == '1',
+                     'no haproxy binary')
+class StampOnARealHaproxy(unittest.TestCase):
+    """The rendered stamp rules, run by haproxy, answering with the stamp."""
+
+    def setUp(self):
+        lines = active_lines(render('hap_listener.tpl', coraza=True))
+        first = lines.index('http-request del-header X-WHP-WAF-Body')
+        last = index_of(lines, r'^http-request set-header X-WHP-WAF-Body ')
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            self.port = s.getsockname()[1]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = os.path.join(tmp.name, 'haproxy.cfg')
+        with open(cfg, 'w') as f:
+            f.write('defaults\n    mode http\n    timeout client 5s\n'
+                    '    timeout connect 5s\n    timeout server 5s\n'
+                    'frontend fe\n    bind 127.0.0.1:%d\n' % self.port)
+            f.write(''.join('    %s\n' % l for l in lines[first:last]))
+            f.write('    http-request return status 200 hdr x-stamp "%[var(txn.waf_body)]"\n')
+        proc = subprocess.Popen([HAPROXY, '-db', '-f', cfg],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        for _ in range(100):
+            try:
+                socket.create_connection(('127.0.0.1', self.port), 1).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        self.fail('haproxy did not start')
+
+    def stamp(self, length, body):
+        # One send, so the body is buffered when the rules run.
+        with socket.create_connection(('127.0.0.1', self.port), 5) as s:
+            s.sendall(b'POST / HTTP/1.1\r\nHost: a.example.test\r\n'
+                      b'Content-Length: %s\r\nConnection: close\r\n\r\n%s'
+                      % (length.encode(), body))
+            answer = s.recv(1000).decode()
+        return re.search(r'(?im)^x-stamp:\s*(\S*)', answer).group(1)
+
+    def test_a_whole_body_is_complete(self):
+        self.assertEqual(self.stamp('5', b'hello'), 'complete')
+        self.assertEqual(self.stamp('000000005', b'hello'), 'complete')
+
+    def test_a_cut_body_is_partial(self):
+        self.assertEqual(self.stamp('500', b'hello'), 'partial')
+
+    def test_a_length_that_wraps_to_what_is_buffered_is_partial(self):
+        for length in ('4294967301', '0004294967301', '8589934597'):
+            with self.subTest(length=length):
+                self.assertEqual(self.stamp(length, b'hello'), 'partial')
 
 
 if __name__ == '__main__':
