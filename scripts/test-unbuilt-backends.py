@@ -218,8 +218,10 @@ class BuiltinTemplates(unittest.TestCase):
             override = os.path.basename(path)[:-len('.tpl')]
             with self.subTest(override=override):
                 block = hm.render_backend('site', override, False, [
-                    {'server_name': 'w1', 'server_options': None},
-                    {'server_name': 'w2', 'server_options': 'None'}])
+                    {'server_name': 'w1', 'server_address': '10.0.0.10',
+                     'server_port': 80, 'server_options': None},
+                    {'server_name': 'w2', 'server_address': '10.0.0.11',
+                     'server_port': 80, 'server_options': 'None'}])
                 self.assertNotIn('None', block)
                 self.assertEqual(re.findall(r'(?m)^backend (\S+)', block),
                                  ['site-backend', 'site-sse-backend'])

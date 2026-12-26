@@ -318,6 +318,14 @@ def seed_database(db_path):
                      servers=(('web1', '10.0.0.10', 8080, None),
                               ('web2', '10.0.0.11', 8080, 'None')))
 
+        # Values stored before the API checked them: left out, not rendered.
+        add_site('stored-options.example.test', 'stored-options',
+                 servers=(('web1', '10.0.0.10', 8080, 'check\n    not-a-keyword'),))
+        add_site('stored-name.example.test', 'stored-name',
+                 servers=(('web 1', '10.0.0.10', 8080, 'check'),))
+        add_site('stored-override.example.test', 'stored-override', override='hap_header')
+        add_site('stored domain.example.test', 'stored-domain')
+
         # Cert/management-only domain: registered for certificates, no backend.
         # generate_config() has an explicit branch for this.
         cur.execute(
@@ -327,7 +335,7 @@ def seed_database(db_path):
         )
 
         # Both map_ip() shapes: a single address and a CIDR.
-        for ip in ('203.0.113.66', '198.51.100.0/24'):
+        for ip in ('203.0.113.66', '198.51.100.0/24', 'fe80::1%x\nnot-an-entry'):
             cur.execute('INSERT INTO blocked_ips (ip_address, reason, blocked_by) '
                         'VALUES (?, ?, ?)', (ip, 'validation fixture', 'gate'))
         conn.commit()

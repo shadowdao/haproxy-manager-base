@@ -267,11 +267,110 @@ def init_db():
 
         conn.commit()
 
-def validate_ip_address(ip_string):
-    """Validate if a string is a valid IP address"""
+# ---------------------------------------------------------------------------
+# Input validation
+#
+# Domains, backend and server values and blocked IPs are written into
+# haproxy.cfg, map files and runtime CLI commands, all of which are line based.
+# The same checks run on API input and, because every regeneration renders them
+# again, on values already stored in the database. Each clean_* function returns
+# the value with surrounding whitespace removed, or raises ValueError.
+# ---------------------------------------------------------------------------
+_DOMAIN_RE = re.compile(r'[\w.*\[\]][\w.*:\[\]-]{0,254}')
+_BACKEND_NAME_RE = re.compile(r'[A-Za-z0-9_.:-]{1,255}')
+_SERVER_NAME_RE = re.compile(r'[\w.:*@+-]{1,255}')
+_SERVER_ADDRESS_RE = re.compile(r'[\w.:@/\[\]-]{1,255}')
+# Printable ASCII and tab. No '$': HAProxy expands variables in quoted strings.
+_SERVER_OPTIONS_RE = re.compile(r'[\t\x20-\x23\x25-\x7e]*')
+
+
+def _clean(value, pattern, what):
+    if isinstance(value, str):
+        value = value.strip()
+        if pattern.fullmatch(value):
+            return value
+    raise ValueError(f'invalid {what}: {value!r}')
+
+
+def clean_domain(value):
+    return _clean(value, _DOMAIN_RE, 'domain')
+
+
+def is_valid_domain(value):
+    """True if value is usable as it stands (certificate names and paths)."""
     try:
-        ipaddress.ip_address(ip_string)
-        return True
+        return clean_domain(value) == value
+    except ValueError:
+        return False
+
+
+def clean_server_port(value):
+    text = str(value).strip() if type(value) in (int, str) else ''
+    if re.fullmatch(r'[0-9]{1,5}', text) and int(text) <= 65535:
+        return int(text)
+    raise ValueError(f'invalid server port: {value!r}')
+
+
+def clean_server_options(value):
+    """Keywords for one `server` line: any of them, on that line only."""
+    if value is None or value == 'None':
+        return ''
+    value = _clean(value, _SERVER_OPTIONS_RE, 'server options')
+    # An open quote or a trailing escape makes HAProxy reject the whole file.
+    quote, escaped = None, False
+    for char in value:
+        if escaped:
+            escaped = False
+        elif char == '\\' and quote != "'":
+            escaped = True
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in '"\'':
+            quote = char
+        elif char == '#':
+            break
+    if quote or escaped:
+        raise ValueError(f'invalid server options: unbalanced quote or escape: {value!r}')
+    return value
+
+
+def clean_ip_or_cidr(value):
+    """A blocked-IP entry: IPv4/IPv6 address, optionally /prefix or /netmask."""
+    if isinstance(value, str):
+        value = value.strip()
+        address, slash, mask = value.partition('/')
+        try:
+            # '%' starts an IPv6 zone id, which may hold any character.
+            if '%' in address:
+                raise ValueError
+            ip = ipaddress.ip_address(address)
+            if not slash:
+                return value
+            if re.fullmatch(r'[0-9]{1,3}', mask) and int(mask) <= ip.max_prefixlen:
+                return value
+            if ip.version == 4 and str(
+                    ipaddress.IPv4Network(f'0.0.0.0/{mask}').netmask) == mask:
+                return value
+        except ValueError:
+            pass
+    raise ValueError(f'invalid IP address or CIDR: {value!r}')
+
+
+def valid_blocked_entries(values):
+    """The stored entries that may be written to the map or sent to HAProxy."""
+    out = []
+    for value in values:
+        try:
+            out.append(clean_ip_or_cidr(value))
+        except ValueError as e:
+            logger.error(f"Skipping stored blocked IP: {e}")
+    return list(dict.fromkeys(out))
+
+
+def validate_ip_address(ip_string):
+    """Validate if a string is a single IP address (no CIDR)"""
+    try:
+        return clean_ip_or_cidr(ip_string) == ip_string and '/' not in ip_string
     except ValueError:
         return False
 
@@ -1494,6 +1593,12 @@ def add_domain():
         return jsonify({'status': 'error', 'message': 'Domain and backend_name are required'}), 400
 
     try:
+        clean_domain(domain)
+    except ValueError as e:
+        log_operation('add_domain', False, str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+
+    try:
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
 
@@ -1599,6 +1704,10 @@ def request_ssl():
     if not domain:
         log_operation('request_ssl', False, 'Domain not provided')
         return jsonify({'status': 'error', 'message': 'Domain is required'}), 400
+
+    if not is_valid_domain(domain):
+        log_operation('request_ssl', False, f'Invalid domain: {domain!r}')
+        return jsonify({'status': 'error', 'message': 'Invalid domain'}), 400
 
     try:
         # Defensive: clear any stale lock left by a SIGKILLed prior run.
@@ -2490,6 +2599,10 @@ def request_certificates():
     error_count = 0
     
     for domain in domains:
+        if not is_valid_domain(domain):
+            results.append({'domain': domain, 'status': 'error', 'message': 'Invalid domain'})
+            error_count += 1
+            continue
         try:
             # Prepare domain list for certbot (include www subdomain if requested)
             certbot_domains = [domain]
@@ -2817,6 +2930,12 @@ def add_blocked_ip():
         return jsonify({'status': 'error', 'message': 'IP address is required'}), 400
 
     try:
+        ip_address = clean_ip_or_cidr(ip_address)
+    except ValueError as e:
+        log_operation('add_blocked_ip', False, str(e))
+        return jsonify({'status': 'error', 'message': 'Invalid IP address or CIDR'}), 400
+
+    try:
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             cursor.execute('INSERT INTO blocked_ips (ip_address, reason, blocked_by) VALUES (?, ?, ?)',
@@ -2947,7 +3066,7 @@ def sync_blocked_ips():
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT ip_address FROM blocked_ips ORDER BY ip_address')
-            blocked_ips = [row[0] for row in cursor.fetchall()]
+            blocked_ips = valid_blocked_entries(row[0] for row in cursor.fetchall())
         
         # Clear the runtime map and re-add every blocked IP. The map is
         # referenced by FILE PATH: `clear map #0` (what this used to send, with
@@ -3444,7 +3563,7 @@ def dns_challenge_request():
         base_domain = base_domain[2:]
 
     # Validate base_domain format
-    if not re.match(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*$', base_domain):
+    if not re.fullmatch(r'[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*', base_domain):
         return jsonify({'success': False, 'error': 'Invalid domain format'}), 400
 
     # Clean up any previous challenge files
@@ -3522,7 +3641,7 @@ def dns_challenge_verify():
         base_domain = base_domain[2:]
 
     # Validate base_domain format
-    if not re.match(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*$', base_domain):
+    if not re.fullmatch(r'[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*', base_domain):
         return jsonify({'success': False, 'error': 'Invalid domain format'}), 400
 
     # Create proceed signal file so the auth hook can continue
@@ -3924,11 +4043,28 @@ def backend_template_file(template_override):
     return ('hap_backend' if template_override is None else template_override) + '.tpl'
 
 
+def check_template_override(template_override):
+    """Of the built-in templates, only the backend ones may be selected."""
+    if template_override is None:
+        return
+    # The same path segments Jinja's loader ignores.
+    relative = '/'.join(part for part in backend_template_file(template_override).split('/')
+                        if part not in ('', '.'))
+    if not relative.startswith('hap_backend') and (TEMPLATE_DIR / relative).exists():
+        raise ValueError(f'{template_override!r} is not a backend template')
+
+
 def render_backend(name, template_override, ssl_enabled, servers):
     if not servers:
         raise ValueError('no servers')
-    servers = [{**server, 'server_options': ''}
-               if server.get('server_options') in (None, 'None') else server
+    check_template_override(template_override)
+    name = _clean(name, _BACKEND_NAME_RE, 'backend name')
+    servers = [{**server,
+                'server_name': _clean(server.get('server_name'), _SERVER_NAME_RE, 'server name'),
+                'server_address': _clean(server.get('server_address'), _SERVER_ADDRESS_RE,
+                                         'server address'),
+                'server_port': clean_server_port(server.get('server_port')),
+                'server_options': clean_server_options(server.get('server_options'))}
                for server in servers]
     context = {'name': name, 'servers': servers}
     if template_override is None:
@@ -4110,6 +4246,7 @@ def generate_config():
                 ''', (domain['backend_id'],))
                 servers = [dict(server) for server in cursor.fetchall()]
 
+                clean_domain(domain['domain'])
                 if domain['template_override'] is not None:
                     logger.info(f"Template Override is set to: {domain['template_override']}")
                 config_backends.append(render_backend(
@@ -4118,7 +4255,7 @@ def generate_config():
                 logger.info(f"Added backend block for: {domain['backend_name']}")
                 return True
             except Exception as e:
-                logger.warning(f"Domain {domain['domain']} is NOT routed: template "
+                logger.warning(f"Domain {domain['domain']!r} is NOT routed: template "
                                f"{backend_template_file(domain['template_override'])} failed for backend "
                                f"{domain['backend_name']}: {type(e).__name__}: {e}")
                 return False
@@ -4139,11 +4276,11 @@ def generate_config():
 
             try:
                 domain_acl = template_env.get_template('hap_subdomain_acl.tpl').render(
-                    domain=domain['domain'],
-                    name=domain['backend_name']
+                    domain=domain['domain'].strip(),
+                    name=domain['backend_name'].strip()
                 )
                 config_acls.append(domain_acl)
-                routed_hosts.append(domain['domain'])
+                routed_hosts.append(domain['domain'].strip())
                 logger.info(f"Added ACL for domain: {domain['domain']}")
             except Exception as e:
                 logger.error(f"Error generating domain ACL for {domain['domain']}: {e}")
@@ -4162,13 +4299,13 @@ def generate_config():
 
             try:
                 # Strip *. prefix to get base domain for hdr_end matching
-                base_domain = domain['domain']
+                base_domain = domain['domain'].strip()
                 if base_domain.startswith('*.'):
                     base_domain = base_domain[2:]
 
                 domain_acl = template_env.get_template('hap_wildcard_acl.tpl').render(
-                    domain=domain['domain'],
-                    name=domain['backend_name'],
+                    domain=domain['domain'].strip(),
+                    name=domain['backend_name'].strip(),
                     base_domain=base_domain
                 )
                 config_acls.append(domain_acl)
@@ -4832,7 +4969,7 @@ def update_blocked_ips_map(promote_backup=True):
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT ip_address FROM blocked_ips ORDER BY ip_address')
-            blocked_ips = [row[0] for row in cursor.fetchall()]
+            blocked_ips = valid_blocked_entries(row[0] for row in cursor.fetchall())
 
         # Write map file in HAProxy map format: <key> <value>
         # For IP blocking, we use: <ip_or_cidr> 1
@@ -4959,6 +5096,7 @@ def add_ip_to_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     this block -- which it does regardless; see the section comment above.
     """
     try:
+        ip_address = clean_ip_or_cidr(ip_address)
         haproxy_cli(
             'add map %s %s %s' % (BLOCKED_IPS_MAP_PATH, ip_address, BLOCKED_IPS_MAP_VALUE),
             worker=True, expect_empty=True)
@@ -4999,6 +5137,7 @@ def remove_ip_from_runtime_map(ip_address, verify=True, stop_on_timeout=False):
     the file had drifted apart.
     """
     try:
+        ip_address = clean_ip_or_cidr(ip_address)
         try:
             haproxy_cli('del map %s %s' % (BLOCKED_IPS_MAP_PATH, ip_address),
                         worker=True, expect_empty=True)
