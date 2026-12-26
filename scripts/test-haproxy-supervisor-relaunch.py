@@ -22,6 +22,7 @@ validate-rendered-config.py also needs the binary) and on a dev box with haproxy
 """
 import atexit
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -31,6 +32,11 @@ import sys
 import tempfile
 import time
 import unittest
+
+# These tests SIGABRT real haproxy workers. In the image build a core would land
+# in /haproxy and be published with the layer (~63 MB each, build environment
+# included), so no core for this process or anything it starts.
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUPERVISOR = os.path.join(HERE, 'haproxy-supervisor.sh')
