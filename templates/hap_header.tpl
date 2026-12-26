@@ -156,11 +156,10 @@ global
     # DO NOT RAISE THIS WITHOUT RE-MEASURING -- three ceilings, all measured:
     #   * TIME. Coraza+CRS 4.25 costs ~3.3 ms per KB of body (linear; 31 KB
     #     base64 = 104 ms, 15 KB = ~50 ms on a 32-core box). The SPOE
-    #     `timeout processing` is 100 ms (hap_coraza_spoe_engine.tpl) and a
-    #     timeout FAILS OPEN: with tune.bufsize 32768 a payload at byte 0 of a
-    #     30 KB base64 multipart body passed 933180 uninspected. A larger
-    #     buffer is a bypass, not more coverage, unless the timeout (and CPU
-    #     budget) grows with it.
+    #     `timeout processing` (hap_coraza_spoe_engine.tpl) bounds the wait,
+    #     and a request that outlasts it is forwarded. A larger buffer needs
+    #     the timeout and CPU budget to grow with it. Some content costs far
+    #     more per KB than base64.
     #   * FRAME. coraza-spoa's SPOP library (dropmorepackets/haproxy-go
     #     v0.0.8) refuses a HELLO whose max-frame-size exceeds 65535; HAProxy
     #     derives its offer from bufsize. bufsize >= 64 KB = every SPOE
