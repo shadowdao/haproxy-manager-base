@@ -602,6 +602,8 @@ For that exact host (case and port ignored), then `GET /api/regenerate`:
 - The body is buffered whole before the panel is contacted: at most 12 KB (413;
   less if the URL and headers are unusually large) and within 10 s (408). A
   stalled upload never reaches the panel.
+- Only `GET`, `HEAD`, `POST`, `DELETE` and `OPTIONS` are passed on; any other
+  method on the proxied paths gets 405.
 - With the WAF on, `option http-buffer-request` waits first: a stalled upload
   smaller than the buffer gets its 408 only after 30 s (`timeout
   http-request`, shared by every site), and is not counted in the 16 until

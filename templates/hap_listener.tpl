@@ -85,11 +85,13 @@ frontend web
 {%- if panel_app %}
     # Panel app route: how much of the buffer the request line and headers take,
     # measured BEFORE anything below rewrites the URL or deletes a header (the
-    # bytes received are what filled the buffer). Used by the completeness
-    # check for bodies without a Content-Length, further down.
+    # bytes received are what filled the buffer; the method, any token of any
+    # length, is part of them). Used by the completeness check for bodies
+    # without a Content-Length, further down.
     acl panel_app_raw_host req.hdr(host),field(1,:),lower -m str {{ panel_app.host }}
     http-request set-var(txn.panel_url) url,length if panel_app_raw_host
-    http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url) if panel_app_raw_host
+    http-request set-var(txn.panel_meth) method,length if panel_app_raw_host
+    http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url),add(txn.panel_meth) if panel_app_raw_host
 {%- endif %}
 
     # --- URI normalisation (MUST be the first path-touching block here) ---
@@ -802,6 +804,8 @@ frontend web
     # the multipart-without-Content-Length patch further down, which `allow`
     # would skip). req.fhdr in an ACL matches any Content-Type line.
     http-request deny deny_status 400 hdr x-whp-edge-block "multipart-not-accepted" if panel_app_req { req.fhdr(content-type) -m sub -i multipart/ }
+    # Only the methods the panel serves here (MCP, OAuth, CORS preflight).
+    http-request deny deny_status 405 if panel_app_req !{ method GET HEAD POST DELETE OPTIONS }
     # The whole body is here before the panel is contacted, so a stalled
     # upload never takes one of its connections: wait (408 after the timeout;
     # the stream counts against the concurrency limit meanwhile) and refuse

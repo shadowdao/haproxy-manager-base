@@ -343,7 +343,11 @@ def recorder(seen, name, held=None, release=None):
             self.send_header('content-length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        do_GET = do_POST = do_DELETE = do_PUT = do_OPTIONS = _any
+        def __getattr__(self, name):
+            # Every method is received, so "nothing reached the panel" means it.
+            if name.startswith("do_"):
+                return self._any
+            raise AttributeError(name)
 
         def log_message(self, *a):
             pass
@@ -381,10 +385,11 @@ class H2:
             out.append(size)
         return bytes(out) + text.encode()
 
-    def stall(self, stream, path, sent, length=None, method='POST', extra=()):
+    def stall(self, stream, path, sent, length=None, method='POST', extra=(),
+              scheme='https', authority=HOST):
         """POST with `sent` bytes of body and never an end of stream."""
-        fields = [(':method', method), (':scheme', 'https'), (':path', path),
-                  (':authority', HOST), ('x-hold', '1')] + list(extra)
+        fields = [(':method', method), (':scheme', scheme), (':path', path),
+                  (':authority', authority), ('x-hold', '1')] + list(extra)
         if length is not None:
             fields.append(('content-length', str(length)))
         block = b''.join(b'\x00' + self.string(n) + self.string(v) for n, v in fields)
@@ -844,27 +849,41 @@ class Live(Rendered):
         'path that shrinks when normalised': ('/.', 2, ()),
         'header': ('x-pad', 1, ()),
         'header the edge deletes': ('x-forwarded-for', 1, ()),
+        'many headers': ('x-pad-', 1, ()),
+        # Request line and pseudo-header parts (review 146).
+        'method': ('A', 1, ()),
+        'port in the authority': ('0', 1, ()),
+        'scheme': ('a', 1, ()),
     }
 
     def long_request(self, kind, size):
         piece, width, _ = self.LONG[kind]
         path, extra = '/oauth/register', []
-        if kind.startswith('query'):
+        line = {'method': 'POST', 'authority': HOST, 'scheme': 'https'}
+        if kind == 'method':
+            line['method'] = piece * size
+        elif kind == 'port in the authority':
+            line['authority'] = HOST + ':' + piece * size + '443'
+        elif kind == 'scheme':
+            line['scheme'] = piece * size
+        elif kind == 'many headers':
+            extra = [('%s%d' % (piece, i), 'a' * (size // 90)) for i in range(90)]
+        elif kind.startswith('query'):
             path += '?x=' + piece[3:] * (size // width)
         elif kind.startswith('path'):
             path = '/oauth' + piece * (size // width) + '/register'
         else:
             extra = [(piece, 'a' * size)]
-        return path, extra
+        return path, extra, line
 
     def unfinished(self, h2, kind, size, body):
         """One request whose body never ends; True if the panel saw it."""
-        path, extra = self.long_request(kind, size)
+        path, extra, line = self.long_request(kind, size)
         before = len(self.held)
         if h2:
             conn = H2(self.https_port, self.path('ca/ca.pem'), '127.0.0.2')
             sock = conn.sock
-            conn.stall(1, path, body, extra=extra)
+            conn.stall(1, path, body, extra=extra, **line)
             conn.wait(1, 0.25)
         else:
             ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
@@ -872,7 +891,8 @@ class Live(Rendered):
             sock = ctx.wrap_socket(socket.create_connection(
                 ('127.0.0.1', self.https_port), 8, source_address=('127.0.0.2', 0)),
                 server_hostname=HOST)
-            head = 'POST %s HTTP/1.1\r\nHost: %s\r\nX-Hold: 1\r\n' % (path, HOST)
+            head = '%s %s HTTP/1.1\r\nHost: %s\r\nX-Hold: 1\r\n' % (
+                line['method'], path, line['authority'])
             head += ''.join('%s: %s\r\n' % f for f in extra)
             head += 'Transfer-Encoding: chunked\r\n\r\n'
             chunk = '%x\r\n%s\r\n' % (body, 'a' * body) if body else ''
@@ -889,8 +909,11 @@ class Live(Rendered):
             self.start(env={} if waf else {'HAPROXY_CORAZA_SPOE_BACKEND': ''})
             os.environ['HAPROXY_CORAZA_SPOE_BACKEND'] = keep
             forwarded = [(h2, size, body)
-                         for h2 in (False, True)
-                         for size in (9000, 11000, 12500, 13500, 14500)
+                         for h2 in ((True,) if kind == 'scheme' else (False, True))
+                         # The authority is in the buffer twice (URL and Host).
+                         for size in ((5000, 6000, 6500, 7000, 7400)
+                                      if kind == 'port in the authority'
+                                      else (9000, 11000, 12500, 13500, 14500))
                          for body in (0, 1000, 3000, 5000)
                          if self.unfinished(h2, kind, size, body)]
             self.assertEqual(forwarded, [], '%s waf=%s: (h2, size, body)' % (kind, waf))
@@ -909,6 +932,34 @@ class Live(Rendered):
 
     def test_deleted_header_does_not_hide_an_unfinished_body(self):
         self.sweep('header the edge deletes')
+
+    def test_long_method_does_not_hide_an_unfinished_body(self):
+        self.sweep('method')
+
+    def test_long_authority_does_not_hide_an_unfinished_body(self):
+        self.sweep('port in the authority')
+
+    def test_long_scheme_does_not_hide_an_unfinished_body(self):
+        self.sweep('scheme')
+
+    def test_many_headers_do_not_hide_an_unfinished_body(self):
+        self.sweep('many headers')
+
+    def test_only_the_methods_the_panel_needs(self):
+        self.start()
+        for path in ('/mcp', '/oauth/register', '/oauth/token',
+                     '/.well-known/oauth-authorization-server'):
+            for method in ('PUT', 'PATCH', 'TRACE', 'PROPFIND', 'get', 'A' * 4000):
+                before = len(self.seen)
+                self.assertEqual(self.req(path, method=method)[0], 405, (method[:9], path))
+                self.assertEqual(len(self.seen), before, (method[:9], path))
+        for method in ('GET', 'HEAD', 'POST', 'DELETE', 'OPTIONS'):
+            before = len(self.seen)
+            self.req('/mcp', method=method)
+            self.assertEqual(len(self.seen), before + 1, method)
+            self.assertEqual(self.seen[-1]['method'], method)
+        # Sites on the same edge keep every method.
+        self.assertNotEqual(self.req('/mcp', method='PUT', host='site.example.com')[0], 405)
 
     def test_complete_requests_without_a_length_still_work(self):
         self.start()
