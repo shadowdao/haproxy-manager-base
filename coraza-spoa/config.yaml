@@ -58,16 +58,19 @@ applications:
       SecRequestBodyJsonDepthLimit 64
 
       # Argument-count limit, applied to the query string and to the body
-      # (form, JSON and multipart values) separately. Inspection time grows with the number of arguments and has to
-      # stay well inside HAProxy's SPOE `timeout processing` (500ms), so this is
-      # not unlimited: a full 15 KB buffer at this limit measured ~125 ms on an
-      # idle 32-core box and ~265 ms with 16 in parallel. 2000 is twice PHP's
-      # default max_input_vars. Must stay AFTER the Include, which sets 1000.
-      SecArgumentsLimit 2000
+      # (form, JSON and multipart values) separately. A JSON array or object
+      # list counts as one argument besides its values. Inspection time grows
+      # with the number of arguments and has to stay inside HAProxy's SPOE
+      # `timeout processing` (500ms): at this limit, requests filling the 15 KB
+      # body window measured 180-260 ms alone and up to 475 ms with 16 in
+      # parallel on a 32-core box. Must stay AFTER the Include, which sets 1000.
+      SecArgumentsLimit 3000
 
       # Arguments past the limit are not inspected, so a request over it is
-      # denied in every WAF mode, detect_only included. A site that really
-      # posts more can exempt itself with ctl:ruleRemoveById=209621.
+      # denied in every WAF mode, detect_only included. WHP has no per-site
+      # exemption for 2096xx rules: an operator can only switch 209620 and
+      # 209621 off server-wide (never "detect": an older image has neither
+      # rule and will not start with an action update for it).
       SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
           "id:209621,phase:2,deny,status:400,log,t:none,msg:'Argument limit reached: arguments were dropped uninspected',tag:'whp/coraza-arguments-limit',ctl:ruleEngine=On,ctl:auditEngine=On"
 
@@ -75,7 +78,7 @@ applications:
       # together could carry twice as much. 209620 holds the total to the same
       # number. It runs before the CRS body rules, and like 209621 applies in
       # every WAF mode.
-      SecRule &ARGS "@gt 2000" \
+      SecRule &ARGS "@gt 3000" \
           "id:209620,phase:2,deny,status:400,log,t:none,msg:'Too many arguments in query string and body together',tag:'whp/coraza-arguments-limit',ctl:ruleEngine=On,ctl:auditEngine=On"
 
       # CRS long-term-support line (4.25.x); "@owasp_crs" would be the newest CRS.

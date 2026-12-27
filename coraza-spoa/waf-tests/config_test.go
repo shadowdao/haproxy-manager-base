@@ -57,9 +57,13 @@ func TestShippedConfigArgumentLimit(t *testing.T) {
 	list := func(n int) req {
 		return req{uri: "/x.php", ctype: "application/json", body: "[" + strings.Repeat("1,", n-1) + "1]"}
 	}
-	fields := func(n int) req {
-		return req{uri: "/x.php", ctype: mpType,
-			body: mpBody(strings.Repeat(mpPart(`Content-Disposition: form-data; name="a"`, "1"), n))}
+	// A GeoJSON polygon of n points: two values and one array per point.
+	shape := func(n int) req {
+		return req{uri: "/x.php", ctype: "application/json",
+			body: `{"type":"Polygon","coordinates":[[` + strings.Repeat("[-122.12345,37.12345],", n-1) + `[-122.12345,37.12345]]]}`}
+	}
+	idList := func(n int) req {
+		return req{uri: "/x.php", ctype: "application/json", body: `{"ids":[` + strings.Repeat("1234,", n-1) + `1234]}`}
 	}
 
 	for name, r := range map[string]req{
@@ -71,7 +75,8 @@ func TestShippedConfigArgumentLimit(t *testing.T) {
 		}
 	}
 
-	for name, r := range map[string]req{"form": form(1900), "query": query(1900), "json": list(1900)} {
+	for name, r := range map[string]req{"form": form(2900), "query": query(2900), "json": list(2900),
+		"polygon": shape(700), "id list": idList(2900)} {
 		if v := run(w, r); v.matched[209620] || v.matched[209621] {
 			t.Errorf("%s under the limit: matched %v", name, v.ids())
 		}
@@ -84,17 +89,17 @@ func TestShippedConfigArgumentLimit(t *testing.T) {
 		return r
 	}
 	for name, r := range map[string]req{
-		"query and form": split(1000, 1000, form),
-		"query and json": split(1000, 999, list), // an array counts itself too
+		"query and form": split(1500, 1500, form),
+		"query and json": split(1500, 1499, list), // an array counts itself too
 	} {
 		if v := run(w, r); v.matched[209620] || v.matched[209621] {
 			t.Errorf("%s at the total limit: matched %v", name, v.ids())
 		}
 	}
 	for name, r := range map[string]req{
-		"query and form":           split(1001, 1000, form),
-		"query and json":           split(1000, 1001, list),
-		"query and form, both cap": split(2000, 2000, form),
+		"query and form":           split(1501, 1500, form),
+		"query and json":           split(1500, 1501, list),
+		"query and form, both cap": split(3000, 3000, form),
 	} {
 		v := run(w, r)
 		if !v.blocked || v.rule != 209620 || v.status != 400 {
@@ -105,7 +110,6 @@ func TestShippedConfigArgumentLimit(t *testing.T) {
 	// Up to a full buffer of the smallest arguments.
 	for name, r := range map[string]req{
 		"form": form(3800), "query": query(7000), "json": list(7000),
-		"multipart": fields(2100),
 	} {
 		v := run(w, r)
 		if !v.blocked || v.rule != 209621 || v.status != 400 {
