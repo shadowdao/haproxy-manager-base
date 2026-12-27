@@ -57,24 +57,19 @@ applications:
       # trees that could not be sampled. Depth 64 itself costs ~21 ms.
       SecRequestBodyJsonDepthLimit 64
 
-      # Argument-count limit. The recommended file Included above sets 1000 and
-      # denies past it (200004/200005), but under DetectionOnly those only log,
-      # and arguments past the limit are not inspected. 65536 =
-      # SecRequestBodyLimit / 2: no body we accept can reach it (a value takes at
-      # least two bytes), so every argument is inspected. It also covers
-      # multipart fields and XML values. Must stay AFTER the Include.
-      SecArgumentsLimit 65536
+      # Argument-count limit, applied to the query string and to the body
+      # (form, JSON and multipart values) separately. Inspection time grows with the number of arguments and has to
+      # stay well inside HAProxy's SPOE `timeout processing` (500ms), so this is
+      # not unlimited: a full 15 KB buffer at this limit measured ~125 ms on an
+      # idle 32-core box and ~265 ms with 16 in parallel. 2000 is twice PHP's
+      # default max_input_vars. Must stay AFTER the Include, which sets 1000.
+      SecArgumentsLimit 2000
 
-      # Defense in depth: if arguments were ever dropped, Coraza did not see the
-      # whole request. 209620 switches the engine on in enforce mode
-      # (tx.whp_enforce_mode, set in phase 1 by WHP's local-overrides.conf),
-      # 209621 denies; in detect_only it only logs.
-      SecRule TX:whp_enforce_mode "@eq 1" \
-          "id:209620,phase:2,pass,nolog,t:none,chain"
+      # Arguments past the limit are not inspected, so a request over it is
+      # denied in every WAF mode, detect_only included. A site that really
+      # posts more can exempt itself with ctl:ruleRemoveById=209621.
       SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
-          "t:none,ctl:ruleEngine=On"
-      SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
-          "id:209621,phase:2,deny,status:400,log,t:none,msg:'Argument limit reached: arguments were dropped uninspected',tag:'whp/coraza-arguments-limit',ctl:auditEngine=On"
+          "id:209621,phase:2,deny,status:400,log,t:none,msg:'Argument limit reached: arguments were dropped uninspected',tag:'whp/coraza-arguments-limit',ctl:ruleEngine=On,ctl:auditEngine=On"
 
       # CRS long-term-support line (4.25.x); "@owasp_crs" would be the newest CRS.
       Include @crs-setup-lts.conf.example

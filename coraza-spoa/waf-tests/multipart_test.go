@@ -338,8 +338,7 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 // Rule ids must be unique across every directive file the image loads: Coraza
 // refuses to start on a duplicate id, and the sidecar is fail-open, so a clash
 // would silently switch the WAF off fleet-wide. config.yaml is included because
-// it carries inline rules too (e.g. the Coraza 3.8.1 argument-limit guard,
-// 209620/209621, on the coraza-release/3.8.1 branch).
+// it carries inline rules too (the argument-limit guard, 209621).
 func TestRuleIDsUniqueAcrossImage(t *testing.T) {
 	idRx := regexp.MustCompile(`(?m)^[^#\n]*?\bid:'?(\d+)`)
 	seen := map[string]string{}

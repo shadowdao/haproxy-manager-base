@@ -38,27 +38,53 @@ func shippedDirectives(t *testing.T) string {
 	return strings.Join(out, "\n")
 }
 
-// The shipped config must load on this engine, and no argument may go
-// uninspected: the recommended file stops reading at 1000 and, under
-// DetectionOnly, only logs that.
-func TestShippedConfigInspectsEveryArgument(t *testing.T) {
+// The shipped config caps the number of arguments to bound inspection time.
+// Up to the cap every argument is inspected, past the recommended file's 1000
+// included; over it the request is denied, with no WAF mode switched on.
+func TestShippedConfigArgumentLimit(t *testing.T) {
 	w, err := coraza.NewWAF(coraza.NewWAFConfig().
 		WithDirectives(shippedDirectives(t)).
 		WithRootFS(mergefs.Merge(lts.FS, corazaconf.FS, io.OSFS)))
 	if err != nil {
 		t.Fatalf("config.yaml does not load: %v", err)
 	}
-	filler := strings.Repeat("a=1&", 1500)
+	form := func(n int) req {
+		return req{uri: "/x.php", ctype: urlenc, body: strings.Repeat("a=1&", n-1) + "a=1"}
+	}
+	query := func(n int) req {
+		return req{method: "GET", uri: "/x.php?" + strings.Repeat("a&", n-1) + "a"}
+	}
+	list := func(n int) req {
+		return req{uri: "/x.php", ctype: "application/json", body: "[" + strings.Repeat("1,", n-1) + "1]"}
+	}
+	fields := func(n int) req {
+		return req{uri: "/x.php", ctype: mpType,
+			body: mpBody(strings.Repeat(mpPart(`Content-Disposition: form-data; name="a"`, "1"), n))}
+	}
+
 	for name, r := range map[string]req{
-		"query": {method: "GET", uri: "/x.php?" + filler + "f=../../../etc/passwd"},
-		"body":  {uri: "/x.php", ctype: urlenc, body: filler + "f=..%2F..%2F..%2Fetc%2Fpasswd"},
+		"query": {method: "GET", uri: "/x.php?" + strings.Repeat("a=1&", 1500) + "f=../../../etc/passwd"},
+		"body":  {uri: "/x.php", ctype: urlenc, body: strings.Repeat("a=1&", 1500) + "f=..%2F..%2F..%2Fetc%2Fpasswd"},
+	} {
+		if v := run(w, r); !v.matched[930120] || v.matched[209621] {
+			t.Errorf("%s: argument 1501 not inspected, matched %v", name, v.ids())
+		}
+	}
+
+	for name, r := range map[string]req{"form": form(1900), "query": query(1900), "json": list(1900)} {
+		if v := run(w, r); v.matched[209621] {
+			t.Errorf("%s under the limit: matched %v", name, v.ids())
+		}
+	}
+
+	// Up to a full buffer of the smallest arguments.
+	for name, r := range map[string]req{
+		"form": form(3800), "query": query(7000), "json": list(7000),
+		"multipart": fields(2100),
 	} {
 		v := run(w, r)
-		if !v.matched[930120] {
-			t.Errorf("%s: argument past 1000 was not inspected, matched %v", name, v.ids())
-		}
-		if v.matched[200004] || v.matched[200005] {
-			t.Errorf("%s: argument limit reached, matched %v", name, v.ids())
+		if !v.blocked || v.rule != 209621 || v.status != 400 {
+			t.Errorf("%s over the limit: blocked=%v rule=%d status=%d, matched %v", name, v.blocked, v.rule, v.status, v.ids())
 		}
 	}
 }
