@@ -821,7 +821,15 @@ def publish_pem_bundle(dest_path, source_paths):
     backup_path = backup_existing_pem(dest_path)
 
     def _validate_staged(staged_path):
-        return validate_pem_bundle(staged_path)
+        ok, message = validate_pem_bundle(staged_path)
+        if not ok:
+            return ok, message
+        new = read_cert_info(staged_path)
+        blockers = carried_blockers(dest_path, new['names'] if new else ())
+        if blockers:
+            return False, ('it would replace a still valid carried-over certificate and '
+                           f'leave {", ".join(blockers)} without one')
+        return True, None
 
     try:
         write_config_atomically(dest_path, content,
@@ -1539,7 +1547,7 @@ def health_check():
 # quarantine + `certbot delete` would act on the larger bundles).
 EDGE_CAPABILITIES = ['bundle_renewed_flag', 'san_overlap_retirement',
                      'unreachable_names', 'retired_lineage_tree',
-                     'panel-app-route', 'config-status']
+                     'panel-app-route', 'config-status', 'carried_certificates']
 
 
 def _image_version():
@@ -1765,6 +1773,10 @@ def request_ssl():
     if not is_valid_domain(domain):
         log_operation('request_ssl', False, f'Invalid domain: {domain!r}')
         return jsonify({'status': 'error', 'message': 'Invalid domain'}), 400
+
+    refused = carried_refusal(domain, [domain])
+    if refused:
+        return refused
 
     try:
         # Defensive: clear any stale lock left by a SIGKILLed prior run.
@@ -2002,6 +2014,77 @@ def retirement_blockers(candidate, others, bundle_names, served_names,
     return blockers
 
 
+# ---------------------------------------------------------------------------
+# Carried-over certificates
+# ---------------------------------------------------------------------------
+# A certificate installed through POST /api/certificates/carried came from
+# somewhere else (a site moved from another server, with DNS maybe still
+# pointing there). certbot has no lineage for it and may not be able to
+# validate all of its names yet, so while it is valid nothing may replace or
+# retire it if that would leave a name this edge serves without a valid
+# certificate - whatever the caller says about that name being unreachable.
+#
+# The mark is a file named after the certificate's fingerprint, so it stops
+# applying by itself once another certificate is in that .pem. Without any
+# mark (every edge that never uses the endpoint) nothing here changes.
+
+def cert_carried_dir():
+    return _cert_sibling_dir('cert-carried')
+
+
+def _carried_marker(fingerprint):
+    return os.path.join(cert_carried_dir(), fingerprint.replace(':', '').upper())
+
+
+def is_carried(info, now=None):
+    """Is read_cert_info() result `info` a marked, still valid certificate?"""
+    if not info or not info.get('fingerprint') or info.get('not_after') is None:
+        return False
+    if info['not_after'] <= (time.time() if now is None else now):
+        return False
+    return os.path.exists(_carried_marker(info['fingerprint']))
+
+
+def replacement_blockers(dest_path, new_names):
+    """Served names that would have no valid certificate left if the one in
+    dest_path were replaced by one covering new_names."""
+    old = read_cert_info(dest_path) if os.path.exists(dest_path) else None
+    if old is None:
+        return []
+    others = []
+    for fname in sorted(os.listdir(SSL_CERTS_DIR)):
+        path = os.path.join(SSL_CERTS_DIR, fname)
+        if fname.endswith('.pem') and path != dest_path:
+            info = read_cert_info(path)
+            if info:
+                # A copy of the same certificate under another name counts.
+                others.append({**info, 'fingerprint': None})
+    return retirement_blockers(old, others, new_names, _served_names(), ())
+
+
+def carried_blockers(dest_path, new_names):
+    """replacement_blockers() if dest_path holds a carried certificate, else []."""
+    if not os.path.isdir(cert_carried_dir()) or not os.path.exists(dest_path):
+        return []
+    if not is_carried(read_cert_info(dest_path)):
+        return []
+    return replacement_blockers(dest_path, new_names)
+
+
+def carried_refusal(domain, new_names):
+    """The 409 answer for an ACME order whose result could not be published
+    over the carried certificate of `domain`, or None. Checked before certbot
+    runs so no order is spent."""
+    blockers = carried_blockers(os.path.join(SSL_CERTS_DIR, f'{domain}.pem'), new_names)
+    if not blockers:
+        return None
+    message = (f'{domain} has a carried-over certificate that is still valid; a certificate '
+               f'for only {", ".join(new_names)} would leave {", ".join(blockers)} without one')
+    log_operation('carried_certificate_kept', False, message)
+    return jsonify({'status': 'error', 'message': message, 'error': message,
+                    'would_drop': blockers}), 409
+
+
 def _overlaps_bundle(info, bundle_names):
     return any(_cert_covers(info['names'], b) for b in bundle_names) or \
         any(n in {b.lower() for b in bundle_names} for n in info['names'])
@@ -2054,8 +2137,9 @@ def _quarantine_superseded_certs(keep_path, keep_lineage, bundle_names,
         if not _overlaps_bundle(info, bundle_names):
             continue
         others = [i for f, i in remaining.items() if f != fname]
-        blockers = retirement_blockers(info, others, bundle_names, served,
-                                       unreachable_names)
+        blockers = retirement_blockers(
+            info, others, bundle_names, served,
+            () if is_carried(info) else unreachable_names)
         if blockers:
             logger.warning(
                 "Not retiring %s although it overlaps the new %s bundle: it is "
@@ -2275,6 +2359,10 @@ def request_ssl_bundle():
             'message': f'Too many SANs ({len(names)}); Let\'s Encrypt limit is 100',
         }), 400
 
+    refused = carried_refusal(primary, names)
+    if refused:
+        return refused
+
     # --keep-until-expiring is what -n does anyway when the lineage exists with
     # the same names; it is spelled out so the no-op case is deliberate, and it
     # is detected below rather than reported as an issuance.
@@ -2437,6 +2525,98 @@ def request_ssl_bundle():
     except Exception as e:
         log_operation('request_ssl_bundle', False, str(e))
         return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@app.route('/api/certificates/carried', methods=['POST'])
+@require_api_key
+def install_carried_certificate():
+    """Serve a certificate brought over from another server.
+
+    Body: {"domain": "example.com", "certificate": "<PEM, leaf first>",
+           "key": "<PEM>", "domains": ["www.example.com", ...]}
+
+    Published as <domain>.pem and marked as carried (see "Carried-over
+    certificates"). `domains` are further hostnames of the same site; each one
+    the certificate covers and this edge serves is switched to it. The key is
+    never logged or returned.
+    """
+    data = request.get_json(silent=True) or {}
+    domain, chain, key = data.get('domain'), data.get('certificate'), data.get('key')
+    extra = data.get('domains') or []
+
+    def refuse(message, status=400, **more):
+        log_operation('install_carried_certificate', False, f'{domain}: {message}')
+        return jsonify({'status': 'error', 'message': message, 'error': message, **more}), status
+
+    if not (isinstance(domain, str) and is_valid_domain(domain) and '*' not in domain):
+        return refuse('"domain" must be a hostname')
+    if not (isinstance(chain, str) and isinstance(key, str) and chain and key):
+        return refuse('"certificate" and "key" are required')
+    if not isinstance(extra, list) or not all(
+            isinstance(n, str) and is_valid_domain(n) for n in extra):
+        return refuse('"domains" must be a list of hostnames')
+
+    dest = os.path.join(SSL_CERTS_DIR, f'{domain}.pem')
+    os.makedirs(cert_staging_dir(), exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=cert_staging_dir()) as tmp:
+            sources = []
+            for name, text in (('chain.pem', chain), ('key.pem', key)):
+                path = os.path.join(tmp, name)
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'w') as fh:
+                    fh.write(text)
+                sources.append(path)
+            info = read_cert_info(sources[0])
+            if info is None:
+                return refuse('the certificate cannot be read')
+            names = info['names']
+            if not _cert_covers(names, domain):
+                return refuse(f'the certificate does not cover {domain}')
+            current = read_cert_info(dest) if os.path.exists(dest) else None
+            if current and current['fingerprint'] != info['fingerprint']:
+                blockers = replacement_blockers(dest, names)
+                if blockers:
+                    return refuse(f'{domain}.pem is still the only valid certificate for '
+                                  f'{", ".join(blockers)}', 409, would_drop=blockers)
+                if (not is_carried(current) and current['not_after'] and info['not_after']
+                        and current['not_after'] > info['not_after']
+                        and all(_cert_covers(current['names'], n) for n in names)):
+                    return refuse(f'{domain}.pem already holds a valid certificate that '
+                                  'lasts longer and covers the same names', 409)
+            # Marked first: the mark does nothing until the .pem holds this
+            # certificate, and it must never be served unmarked.
+            os.makedirs(cert_carried_dir(), exist_ok=True)
+            with open(_carried_marker(info['fingerprint']), 'w'):
+                pass
+            publish_pem_bundle(dest, sources)
+    except CertificatePublishError as e:
+        return refuse(str(e), 400)
+    except OSError as e:
+        return refuse(f'could not store the certificate: {e.strerror}', 500)
+
+    get_or_create_secret(_cert_sibling_dir('edge-reach-secret'))
+    hosts = [n for n in dict.fromkeys([domain, *extra]) if _cert_covers(names, n)]
+
+    def apply(cursor):
+        attached = []
+        for host in hosts:
+            cursor.execute('UPDATE domains SET ssl_enabled = 1, ssl_cert_path = ? '
+                           'WHERE domain = ?', (dest, host))
+            if cursor.rowcount:
+                attached.append(host)
+        return attached
+
+    try:
+        attached = commit_change(apply, domain)
+    except ConfigError as e:
+        return refuse(str(e), e.status)
+    except Exception as e:
+        return refuse(str(e), 500)
+    log_operation('install_carried_certificate', True)
+    return jsonify({'status': 'success', 'cert_path': dest, 'names': sorted(names),
+                    'not_after': info['not_after'],
+                    'fingerprint': info['fingerprint'].replace(':', ''),
+                    'attached': attached})
+
 
 @app.route('/api/certificates/renew', methods=['POST'])
 @require_api_key
@@ -2665,7 +2845,16 @@ def request_certificates():
             certbot_domains = [domain]
             if include_www and not domain.startswith('www.'):
                 certbot_domains.append(f'www.{domain}')
-            
+
+            blockers = carried_blockers(os.path.join(SSL_CERTS_DIR, f'{domain}.pem'),
+                                        certbot_domains)
+            if blockers:
+                results.append({'domain': domain, 'status': 'error',
+                                'message': 'a still valid carried-over certificate covers '
+                                           f'{", ".join(blockers)}, which this would drop'})
+                error_count += 1
+                continue
+
             # Build certbot command
             cmd = [
                 'certbot', 'certonly', '-n', '--standalone',
@@ -3802,7 +3991,27 @@ def dns_challenge_verify():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 def get_or_create_cluster_secret():
-    """Return a stable secret for QUIC token derivation, generating it once.
+    return get_or_create_secret(CLUSTER_SECRET_PATH)
+
+
+# Present only once a carried-over certificate has been installed. While it
+# is, the edge answers GET /.well-known/edge-reach/<nonce> with
+# sha256(nonce + secret): a caller that asks both this edge directly and a
+# public hostname learns whether the name's traffic arrives here, however many
+# proxies sit in between.
+def edge_reach_secret():
+    try:
+        with open(_cert_sibling_dir('edge-reach-secret')) as fh:
+            value = fh.read().strip()
+    except OSError:
+        return ''
+    return value if re.fullmatch(r'[0-9a-f]{64}', value) else ''
+
+
+def get_or_create_secret(path):
+    """Return the stable secret stored at `path`, generating it once.
+
+    Written for the QUIC cluster-secret, which the notes below describe.
 
     HAProxy uses `cluster-secret` to key QUIC Retry/address-validation tokens.
     Without a stable value it picks a random one each (re)start and logs a
@@ -3814,8 +4023,8 @@ def get_or_create_cluster_secret():
     behaviour), so QUIC still works.
     """
     try:
-        if os.path.exists(CLUSTER_SECRET_PATH):
-            with open(CLUSTER_SECRET_PATH, 'r') as f:
+        if os.path.exists(path):
+            with open(path, 'r') as f:
                 secret = f.read().strip()
                 if secret:
                     return secret
@@ -3831,7 +4040,7 @@ def get_or_create_cluster_secret():
             # workers healing at once serialise instead of racing to install
             # two different secrets.
             try:
-                fd = os.open(CLUSTER_SECRET_PATH, os.O_RDWR)
+                fd = os.open(path, os.O_RDWR)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     # Re-read under the lock: another worker may have healed it
@@ -3845,33 +4054,33 @@ def get_or_create_cluster_secret():
                     os.write(fd, secret.encode())
                     os.fchmod(fd, 0o600)
                     logger.warning(
-                        "Healed empty QUIC cluster-secret at %s",
-                        CLUSTER_SECRET_PATH)
+                        "Healed empty secret at %s",
+                        path)
                     return secret
                 finally:
                     os.close(fd)
             except Exception as e:
-                logger.error("Failed to heal empty cluster-secret: %s", e)
+                logger.error("Failed to heal empty secret: %s", e)
                 return ''
         # Generate and persist exclusively (0600). hex => config-safe charset.
         secret = os.urandom(32).hex()
-        fd = os.open(CLUSTER_SECRET_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             os.write(fd, secret.encode())
         finally:
             os.close(fd)
-        logger.info("Generated new QUIC cluster-secret at %s", CLUSTER_SECRET_PATH)
+        logger.info("Generated new secret at %s", path)
         return secret
     except FileExistsError:
         # Lost the create race — another render just wrote it; read it back.
         try:
-            with open(CLUSTER_SECRET_PATH, 'r') as f:
+            with open(path, 'r') as f:
                 return f.read().strip()
         except Exception as e:
-            logger.error("Failed to read cluster-secret after race: %s", e)
+            logger.error("Failed to read secret after race: %s", e)
             return ''
     except Exception as e:
-        logger.error("Failed to get/create cluster-secret: %s", e)
+        logger.error("Failed to get/create secret: %s", e)
         return ''
 
 
@@ -4479,6 +4688,7 @@ def build_config(cursor, leave_out=frozenset()):
     # Add Listener Block
     listener_block = template_env.get_template('hap_listener.tpl').render(
         crt_path = SSL_CERTS_DIR,
+        edge_reach_secret = edge_reach_secret(),
         coraza_spoe_backend = coraza_spoe_backend,
         suspension_enabled = suspension_enabled,
         default_splash = default_splash,

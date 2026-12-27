@@ -309,6 +309,11 @@ frontend web
     acl edge_probe_host hdr(host),field(1,:),lower -m str localhost 127.0.0.1
     http-request return status 200 content-type text/plain string ok if is_edge_health edge_probe_host !{ ssl_fc }
     http-request return status 200 content-type text/plain string ok if { path / } edge_probe_host !{ ssl_fc }
+{%- if edge_reach_secret %}
+    # "Does this name's traffic arrive here?" (carried-over certificates).
+    # The answer is a hash of the request's nonce and a per-edge secret.
+    http-request return status 200 content-type text/plain hdr cache-control "no-store" lf-string "%[path,field(4,/),concat({{ edge_reach_secret }}),sha2(256),hex,lower]" if { path_beg /.well-known/edge-reach/ }
+{%- endif %}
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
     #

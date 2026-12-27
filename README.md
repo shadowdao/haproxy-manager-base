@@ -442,6 +442,34 @@ GET /api/certificates/example.com/cert
 Authorization: Bearer your-api-key
 ```
 
+### Carried-over certificates
+
+A certificate brought from another server (a migration) can be served until this
+edge is able to order its own. The domains must already be configured.
+
+```bash
+POST /api/certificates/carried
+Authorization: Bearer your-api-key
+{"domain": "example.com", "certificate": "<PEM chain, leaf first>",
+ "key": "<PEM key>", "domains": ["www.example.com"]}
+
+# Response
+{"status": "success", "cert_path": "/etc/haproxy/certs/example.com.pem",
+ "names": ["example.com", "www.example.com"], "attached": ["example.com", "www.example.com"],
+ "not_after": 1800000000, "fingerprint": "..."}
+```
+
+It is refused (409) if it would drop a name the file at that path already serves.
+While it is valid, no certificate with fewer of this edge's names is published
+over it (API requests answer 409 with `would_drop`; the renewal and sync scripts
+skip it). `GET /health` lists `carried_certificates` among the capabilities.
+
+Once a certificate has been installed this way the edge also answers
+`GET /.well-known/edge-reach/<nonce>` over HTTP and HTTPS with
+`sha256(nonce + secret)`, so a controller can ask for the same nonce locally and
+through public DNS to see whether a name's traffic arrives here. Edges that never
+use the endpoint render the same configuration as before.
+
 ## Certificate Renewal
 
 The HAProxy Manager includes automatic certificate renewal with multiple scheduling options:

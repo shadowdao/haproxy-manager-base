@@ -279,6 +279,31 @@ cert_retire_expired_pems() {
     done
 }
 
+# cert_san_list FILE - the DNS names of the first certificate in FILE, one a line.
+cert_san_list() {
+    openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | tr 'A-Z' 'a-z'
+}
+
+# cert_carried_narrows NEW_CERT DEST - true when DEST holds a still valid
+# carried-over certificate (marked by POST /api/certificates/carried) and
+# NEW_CERT lacks one of its names. Stricter than the API, which also allows
+# dropping names this edge does not serve.
+cert_carried_narrows() {
+    local new="$1" dest="$2" marks fp names name
+    marks="$(dirname "$(dirname "$dest")")/cert-carried"
+    [ -d "$marks" ] && [ -f "$dest" ] || return 1
+    fp="$(openssl x509 -in "$dest" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' | tr -d ':' | tr 'a-f' 'A-F')"
+    [ -n "$fp" ] && [ -e "$marks/$fp" ] || return 1
+    cert_is_expired "$dest" && return 1
+    names="$(cert_san_list "$new")"
+    while read -r name; do
+        [ -n "$name" ] || continue
+        printf '%s\n' "$names" | grep -qxF -- "$name" || return 0
+    done <<< "$(cert_san_list "$dest")"
+    return 1
+}
+
 # cert_publish CERT_FILE KEY_FILE DEST_FILE
 #
 # Assemble CERT_FILE + KEY_FILE into DEST_FILE without ever exposing a
@@ -306,6 +331,11 @@ cert_publish() {
     # (a2) never publish an expired certificate (see cert_is_expired).
     if cert_is_expired "$cert_file"; then
         log_error "cert_publish: certificate $cert_file expired ($(cert_not_after "$cert_file")) - refusing to publish $dest_file"
+        return 1
+    fi
+
+    if cert_carried_narrows "$cert_file" "$dest_file"; then
+        log_error "cert_publish: $dest_file holds a still valid carried-over certificate with names $cert_file lacks - refusing to replace it"
         return 1
     fi
 

@@ -62,6 +62,10 @@ while read -r domain; do
         # reported on every run (ERROR log) without making every run "fail".
         log_error "Skipping EXPIRED certificate lineage $domain (notAfter $(cert_not_after "$CERT_FILE")) - not publishing it"
         SKIPPED_EXPIRED=$((SKIPPED_EXPIRED + 1))
+    elif [ -f "$CERT_FILE" ] && cert_carried_narrows "$CERT_FILE" "$COMBINED_FILE"; then
+        # Not a failure: the carried-over certificate stays until it expires or
+        # a certificate with all of its names is published.
+        log_info "Keeping the carried-over certificate for $domain: this lineage lacks some of its names"
     elif [ -f "$CERT_FILE" ] && [ -f "$KEY_FILE" ]; then
         # Assemble in a staging dir and rename into place. NEVER redirect into
         # $COMBINED_FILE: the shell truncates the live pem before cat runs, and

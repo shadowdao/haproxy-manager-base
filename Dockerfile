@@ -188,6 +188,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-hapctl.py \
  && python3 /haproxy/scripts/test-cert-write-safety.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
+ && python3 /haproxy/scripts/test-carried-certificates.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-body-inspection.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-client-abort.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-upgrade-compat.py \
