@@ -1,19 +1,21 @@
 # Coraza-SPOA sidecar for haproxy-manager.
 #
 # Layout: built from upstream source. main.go is at the repo root; CRS rules
-# are bundled into the binary at build time (referenced as @owasp_crs/), so
-# the CRS version is whatever ships with the pinned coraza-spoa tag.
+# are bundled into the binary at build time, so the CRS versions are whatever
+# ships with the pinned coraza-spoa tag. config.yaml loads the long-term-support
+# line (@owasp_crs_lts/, 4.25.x); catalog-extractor and waf-tests must pin the
+# same lts module version.
 #
 # Pin: review the upstream CHANGELOG (https://github.com/corazawaf/coraza-spoa/releases)
 # before bumping. New tags can ship newer CRS, which can introduce new rules
 # whose IDs fall into the "enforce day-one" ranges in overrides.conf — verify
 # those are still high-confidence before promoting a new tag to prod.
 
-ARG CORAZA_SPOA_VERSION=v0.7.1
+ARG CORAZA_SPOA_VERSION=v0.9.2
 
-# golang:1.25 from the in-house mirror. The 2026-05-12 Cloudflare incident
+# golang:1.26 from the in-house mirror. The 2026-05-12 Cloudflare incident
 # took out docker.io blob pulls TWICE in one day (first for python:3.12-slim,
-# then for this image's golang:1.25), so both are mirrored at
+# then for this image's golang base), so both are mirrored at
 # repo.anhonesthost.net via the .gitea/workflows/mirror-base-image.yaml
 # weekly job.
 #
@@ -22,7 +24,7 @@ ARG CORAZA_SPOA_VERSION=v0.7.1
 # golang mirror is enough) and the binary is CROSS-COMPILED for the target via
 # GOOS/GOARCH. CGO is off (it already was), so cross-compiling is exact. Only
 # the final distroless stage is per target platform (gcr.io publishes arm64).
-FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.25 AS build
+FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.26 AS build
 ARG CORAZA_SPOA_VERSION
 ARG TARGETOS
 ARG TARGETARCH
@@ -76,7 +78,7 @@ RUN git clone --depth 1 --branch "${CORAZA_SPOA_VERSION}" \
 # Runs at build time, so it is built and RUN for the build platform (no
 # GOOS/GOARCH); its JSON output is architecture-neutral and is copied into
 # every target platform's image.
-FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.25 AS catalog
+FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.26 AS catalog
 # Same optional package cache as the build stage (module downloads only).
 ARG PKG_CACHE=
 COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
@@ -94,7 +96,7 @@ RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
 # letting an attack through, fails the image build instead of shipping. Runs for
 # the build platform. The runtime stage copies the marker file, which is what
 # makes BuildKit execute this stage at all (an unreferenced stage is skipped).
-FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.25 AS waftest
+FROM --platform=$BUILDPLATFORM repo.anhonesthost.net/cloud-hosting-platform/golang:1.26 AS waftest
 ARG PKG_CACHE=
 COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
 COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/

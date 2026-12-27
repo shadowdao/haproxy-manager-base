@@ -47,7 +47,7 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Multi-stage build (golang:1.25 → distroless), pinned to upstream coraza-spoa tag |
+| `Dockerfile` | Multi-stage build (golang:1.26 → distroless), pinned to upstream coraza-spoa tag |
 | `config.yaml` | SPOA listener config + one named application `haproxy` |
 | `overrides.conf` | Day-one enforce list (`ctl:ruleEngine=On` for high-confidence rule IDs) |
 | `app-exclusions.conf` | Built-in, pass-only, target-scoped CRS exclusions for specific applications (Dolibarr editor fields), loaded before the CRS rules; ids 992900001-099 |
@@ -63,13 +63,14 @@ Entries include rule IDs, matched patterns, request metadata, and action taken (
 
 ## Upgrading the pin
 
-CRS rules are bundled into the coraza-spoa binary at build time, so the CRS version is whatever ships with the pinned coraza-spoa tag. To upgrade:
+The coraza-spoa tag decides the Coraza engine and the bundled CRS versions. The image loads the CRS **long-term-support** line (`@crs-setup-lts.conf.example`, `@owasp_crs_lts/`, 4.25.x); `@owasp_crs/` in the same binary is the newest CRS and is not used.
 
-1. Check upstream releases: <https://github.com/corazawaf/coraza-spoa/releases>
-2. Skim the CHANGELOG for new/changed rules in the `overrides.conf` ID ranges.
-3. Bump `ARG CORAZA_SPOA_VERSION` in the Dockerfile.
-4. Push to `main` — the Gitea workflow at `.gitea/workflows/build-push-coraza.yaml` rebuilds + pushes `:latest`.
-5. On each host, run `container-manager.sh recreate coraza-spoa` to pull the new image.
+1. Check upstream releases (<https://github.com/corazawaf/coraza-spoa/releases>) and read the Coraza release notes for behaviour changes.
+2. Skim the CRS changelog for new or changed rules in the `overrides.conf` ID ranges.
+3. Bump `ARG CORAZA_SPOA_VERSION` in the Dockerfile. Move the Coraza pin in `mpguard/go.mod` and `waf-tests/go.mod`, and the CRS `lts` pin in `catalog-extractor/go.mod` and `waf-tests/go.mod`, to the versions that tag bundles. The build fails if the Coraza pins differ.
+4. Move WHP's WAF regression net (`scripts/tests/waf-regression` and `scripts/tests/coraza-body-parse-harness` in the WHP repo) to the same versions and run it.
+5. Bump `coraza-spoa/VERSION` (YYYY.MM.N). To publish a candidate without moving `:latest`, push a `coraza-release/<anything>` branch: CI publishes only `:<VERSION>-rc` and `:<sha>`. Pin it per host with WHP's coraza image pin (`/etc/whp/coraza-image`, then `container-manager.sh recreate coraza-spoa`).
+6. A merge to `main` publishes `:latest`, `:<VERSION>` and `:<sha>`. Moving `:latest` IS a fleet-wide rollout: `apply-coraza-waf-mode.sh` pulls `:latest` on every WAF mode apply on unpinned hosts.
 
 ## Tuning false positives
 
@@ -78,14 +79,14 @@ When a legitimate request triggers a blocked rule, the audit log shows the rule 
 1. **Per-rule exception** in `overrides.conf`: `SecRuleRemoveById <id>` (full disable) or `SecRuleRemoveTargetById <id> "<target>"` (targeted exception).
 2. **Drop from the enforce list**: remove the rule's ID range from the `ctl:ruleEngine=On` overrides; it falls back to detect-only.
 
-Application-specific false positives that are the same on every host (an editor that posts HTML) belong in `app-exclusions.conf`, not in `overrides.conf`: a `ctl:ruleRemoveTargetById` has to run before the CRS rule it exempts, so that file is included before `@owasp_crs/*.conf`. Keep each block gated on an application-specific signal, limited to named arguments and rules, add cases to `waf-tests/`, and run `cd coraza-spoa/waf-tests && go test ./...` (a few seconds once the modules are cached).
+Application-specific false positives that are the same on every host (an editor that posts HTML) belong in `app-exclusions.conf`, not in `overrides.conf`: a `ctl:ruleRemoveTargetById` has to run before the CRS rule it exempts, so that file is included before `@owasp_crs_lts/*.conf`. Keep each block gated on an application-specific signal, limited to named arguments and rules, add cases to `waf-tests/`, and run `cd coraza-spoa/waf-tests && go test ./...` (a few seconds once the modules are cached).
 
 After tuning, push the change — CI rebuilds, then `recreate coraza-spoa` on each host to apply.
 
 ## Multi-arch (linux/amd64 + linux/arm64)
 
 The image is built for both platforms **without QEMU**: the two Go stages are
-`FROM --platform=$BUILDPLATFORM` (the in-house `golang:1.25` mirror is amd64-only,
+`FROM --platform=$BUILDPLATFORM` (the in-house `golang:1.26` mirror is amd64-only,
 which is enough) and the binary is cross-compiled with
 `CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH`. The catalog-extractor runs at
 build time on the build platform; its JSON output is architecture-neutral. Only the

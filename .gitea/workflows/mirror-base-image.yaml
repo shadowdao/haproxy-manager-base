@@ -36,6 +36,7 @@ jobs:
         image:
           - { hub: 'python:3.12-slim', dst_path: 'cloud-hosting-platform/python', tag: '3.12-slim' }
           - { hub: 'golang:1.25',      dst_path: 'cloud-hosting-platform/golang', tag: '1.25' }
+          - { hub: 'golang:1.26',      dst_path: 'cloud-hosting-platform/golang', tag: '1.26' }
 
     steps:
       # Only for .gitea/scripts/resolve-base-image.sh.

@@ -114,7 +114,19 @@ func (g *guard) ProcessRequest(r io.Reader, v plugintypes.TransactionVariables, 
 	// The parser reads the same bytes it would have read without the guard.
 	// It copies what it keeps (strings, temp files), so the pooled buffer is
 	// free again once it returns.
-	return g.inner.ProcessRequest(io.MultiReader(bytes.NewReader(buf.Bytes()), r), v, o)
+	body := io.MultiReader(bytes.NewReader(buf.Bytes()), r)
+	// The edge hands over only the first window of a large body, so the parser
+	// hits EOF inside a part. Since Coraza 3.8 that is a strict error unless
+	// Coraza itself cut the body (INBOUND_DATA_ERROR). Say so for a body the
+	// edge stamped partial, for the parser only: every other strict check still
+	// applies to the bytes it did get.
+	stamp := v.RequestHeaders().Get("x-whp-waf-body")
+	if cut, ok := v.InboundDataError().(interface{ Set(string) }); ok && len(stamp) == 1 && stamp[0] == "partial" {
+		was := v.InboundDataError().Get()
+		cut.Set("1")
+		defer cut.Set(was)
+	}
+	return g.inner.ProcessRequest(body, v, o)
 }
 
 func (g *guard) ProcessResponse(r io.Reader, v plugintypes.TransactionVariables, o plugintypes.BodyProcessorOptions) error {
