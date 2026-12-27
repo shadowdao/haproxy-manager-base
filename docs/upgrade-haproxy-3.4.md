@@ -1,9 +1,9 @@
-# Upgrading to HAProxy 3.4 (image 2026.12.13)
+# Upgrading to HAProxy 3.4 (image 2026.12.17)
 
 The image moves from HAProxy 3.2 LTS to 3.4 LTS. Merging to `main` moves
 `:latest`, so a host that pulls `:latest` gets this at its next recreate. **Pin
-a version tag (`:2026.12.11` is the last 3.2 image) until you have done the
-checks below.**
+the newest version tag below 2026.12.17 (all of those are 3.2, e.g.
+`:2026.12.16`) until you have done the checks below.**
 
 ## Before you upgrade
 
@@ -75,7 +75,7 @@ checks below.**
 
 ## Rollback
 
-Recreate the container from the previous version tag (`:2026.12.11`). The
+Recreate the container from the last 3.2 version tag you ran (e.g. `:2026.12.16`). The
 configuration is generated again at start from the database, so nothing needs
 converting; the volumes are unchanged. If you edited a custom template to use
 something only 3.4 knows (for example `tune.quic.listen` or

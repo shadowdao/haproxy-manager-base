@@ -47,7 +47,7 @@ LABEL org.opencontainers.image.title="haproxy-manager-base" \
 # Debian trixie will not take it. See docs/go-port/haproxy-edge-upgrade-and-logging.md
 # in the WHP repo for the version evidence and the rollout plan.
 #
-# Series: 3.4 (LTS, supported to 2031-Q2) since 2026.12.13; what changes for
+# Series: 3.4 (LTS, supported to 2031-Q2) since 2026.12.17; what changes for
 # operators is in docs/upgrade-haproxy-3.4.md. The notes on the 3.2 choice are
 # kept: they explain what the series and the package have to satisfy.
 #

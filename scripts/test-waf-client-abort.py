@@ -140,13 +140,13 @@ class ClientAbort(harness.Live):
 
     def render(self):
         cfg = super().render()
-        # The shipped 100 ms would fail open before a slow test box answers.
+        # The shipped 500 ms could fail open before a slow test box answers.
         path = harness.hm.CORAZA_SPOE_CONFIG_PATH
         with open(path) as fh:
             engine = fh.read()
-        self.assertIn('processing  100ms', engine)
+        self.assertIn('processing  500ms', engine)
         with open(path, 'w') as fh:
-            fh.write(engine.replace('processing  100ms', 'processing  5s'))
+            fh.write(engine.replace('processing  500ms', 'processing  5s'))
         return cfg
 
     def request(self):
