@@ -55,6 +55,21 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 | `mpguard/` | Raw-body multipart pre-check compiled into the coraza-spoa binary (copied in as `internal/whpmpguard`, wrapping Coraza's multipart body processor); feeds deny rules 209646-209649. Unit tests run in the `waftest` stage |
 | `README.md` | This file |
 
+## Memory use
+
+Memory used while inspecting a request grows mostly with the number of
+arguments it splits into, not with its size. Two settings keep the agent within
+the 512 MB container limit WHP sets:
+
+- `GOMEMLIMIT=300MiB` (image default): soft limit for the Go heap. If you give
+  the container more memory, raise it with `docker run -e GOMEMLIMIT=...`.
+- `CORAZA_HEAVY_ARGS` (default 7500, `0` disables): requests with more than 500
+  arguments (estimated from separators) share this budget and wait for each
+  other (`heavygate/`). A request that cannot get a place within 500 ms, the
+  SPOE `timeout processing`, is not inspected and the agent logs `too many
+  request arguments in flight` to `spoa.log`; HAProxy has by then already
+  forwarded it and logged `wafe=1`.
+
 ## Audit log
 
 `/var/log/coraza/audit.log` — JSON, one event per line, RelevantOnly (only requests that triggered ≥1 rule are logged). AI Monitor should be configured to tail this on each host.

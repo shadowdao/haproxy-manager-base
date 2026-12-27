@@ -1,0 +1,28 @@
+diff --git a/internal/application.go b/internal/application.go
+index 65b76e8..18e8495 100644
+--- a/internal/application.go
++++ b/internal/application.go
+@@ -14,6 +14,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/corazawaf/coraza-spoa/internal/whpheavy"
+ 	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
+ 	"github.com/corazawaf/coraza/v3"
+ 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
+@@ -149,6 +150,15 @@ func (a *Application) HandleRequest(ctx context.Context, writer *encoding.Action
+ 		req.ID = sb.String()
+ 	}
+ 
++	// Requests with many arguments share a budget (memory bound). Released after
++	// tx.Close, because deferred calls run in reverse order.
++	release, ok := whpheavy.Acquire(req.Query, req.Body, req.Headers)
++	if !ok {
++		a.Logger.Warn().Str("tx", req.ID).Msg("too many request arguments in flight: not inspected")
++		return nil
++	}
++	defer release()
++
+ 	tx := a.waf.NewTransactionWithID(req.ID)
+ 	defer func() {
+ 		if err == nil && a.ResponseCheck {

@@ -53,12 +53,20 @@ RUN /usr/local/sbin/pkg-cache-repos.sh apt \
 # of Coraza's multipart body processor. The build fails if the binary does not
 # carry it (the TX variable name is a string constant in the package).
 COPY mpguard/ /whp/mpguard/
+# heavygate: bounds how many request arguments are inspected at once. Copied in as
+# internal/whpheavy; the patch adds the call and fails the build if the
+# upstream code it applies to has changed.
+COPY heavygate/ /whp/heavygate/
+COPY patches/ /whp/patches/
 # The source itself is cloned from GitHub over HTTPS (not proxied).
 RUN git clone --depth 1 --branch "${CORAZA_SPOA_VERSION}" \
         https://github.com/corazawaf/coraza-spoa.git . \
     && mkdir internal/whpmpguard \
     && cp /whp/mpguard/*.go internal/whpmpguard/ \
     && rm -f internal/whpmpguard/*_test.go \
+    && mkdir internal/whpheavy \
+    && cp /whp/heavygate/gate.go internal/whpheavy/ \
+    && git apply /whp/patches/heavy-gate.patch \
     && printf 'package main\n\nimport _ "github.com/corazawaf/coraza-spoa/internal/whpmpguard"\n' > whp_mpguard.go \
     && eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && go mod download \
@@ -101,9 +109,11 @@ COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/
 WORKDIR /src
 COPY config.yaml pre-overrides.conf app-exclusions.conf overrides.conf local-overrides.conf ./
 COPY mpguard/ ./mpguard/
+COPY heavygate/ ./heavygate/
 COPY waf-tests/ ./waf-tests/
 RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
     && (cd mpguard && CGO_ENABLED=0 go test -count=1 ./...) \
+    && (cd heavygate && CGO_ENABLED=0 go test -count=1 ./...) \
     && cd waf-tests \
     && CGO_ENABLED=0 go test -count=1 ./... \
     && /usr/local/sbin/pkg-cache-repos.sh restore \
@@ -120,6 +130,9 @@ LABEL org.opencontainers.image.title="coraza-spoa-whp" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=build /out/coraza-spoa /coraza-spoa
+# Soft limit for the Go heap, below the 512 MB container limit WHP sets. Raise
+# it together with the container limit (docker run -e GOMEMLIMIT=...).
+ENV GOMEMLIMIT=300MiB
 COPY config.yaml /etc/coraza-spoa/config.yaml
 COPY overrides.conf /etc/coraza/overrides.conf
 COPY pre-overrides.conf /etc/coraza/pre-overrides.conf
