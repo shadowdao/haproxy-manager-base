@@ -72,8 +72,33 @@ func TestShippedConfigArgumentLimit(t *testing.T) {
 	}
 
 	for name, r := range map[string]req{"form": form(1900), "query": query(1900), "json": list(1900)} {
-		if v := run(w, r); v.matched[209621] {
+		if v := run(w, r); v.matched[209620] || v.matched[209621] {
 			t.Errorf("%s under the limit: matched %v", name, v.ids())
+		}
+	}
+
+	// The total over query string and body is held to the same number.
+	split := func(q, body int, f func(int) req) req {
+		r := f(body)
+		r.uri = query(q).uri
+		return r
+	}
+	for name, r := range map[string]req{
+		"query and form": split(1000, 1000, form),
+		"query and json": split(1000, 999, list), // an array counts itself too
+	} {
+		if v := run(w, r); v.matched[209620] || v.matched[209621] {
+			t.Errorf("%s at the total limit: matched %v", name, v.ids())
+		}
+	}
+	for name, r := range map[string]req{
+		"query and form":           split(1001, 1000, form),
+		"query and json":           split(1000, 1001, list),
+		"query and form, both cap": split(2000, 2000, form),
+	} {
+		v := run(w, r)
+		if !v.blocked || v.rule != 209620 || v.status != 400 {
+			t.Errorf("%s over the total limit: blocked=%v rule=%d status=%d, matched %v", name, v.blocked, v.rule, v.status, v.ids())
 		}
 	}
 
