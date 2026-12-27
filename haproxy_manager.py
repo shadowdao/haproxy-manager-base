@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import os
 from flask import Flask, request, jsonify, render_template, send_file
@@ -2085,6 +2086,101 @@ def carried_refusal(domain, new_names):
                     'would_drop': blockers}), 409
 
 
+def carried_state():
+    """(hosts, stale): hostnames served with a marked, still valid certificate,
+    and the marks that no longer apply."""
+    hosts, stale = set(), []
+    try:
+        marks = os.listdir(cert_carried_dir())
+    except OSError:
+        return hosts, stale
+    for mark in marks:
+        path = os.path.join(cert_carried_dir(), mark)
+        try:
+            with open(path) as fh:
+                record = json.load(fh)
+            pem = os.path.join(SSL_CERTS_DIR, os.path.basename(record['pem']))
+            info = read_cert_info(pem) if os.path.exists(pem) else None
+            if is_carried(info) and _carried_marker(info['fingerprint']) == path:
+                hosts.update(h for h in record['hosts'] if is_valid_domain(h))
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        stale.append(path)
+    return hosts, stale
+
+
+def forget_stale_carried():
+    """Drop marks that no longer apply, and the reach secret with the last."""
+    if not os.path.isdir(cert_carried_dir()):
+        return
+    hosts, stale = carried_state()
+    for path in stale:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    if not hosts:
+        with contextlib.suppress(OSError):
+            os.remove(_cert_sibling_dir('edge-reach-secret'))
+
+
+def certificate_blocks_problem(chain, key):
+    """Why the uploaded PEM texts cannot be used, or None. Every block must be
+    what its field says and every certificate must parse."""
+    certs = _pem_labels(chain)
+    if not certs or any(label != 'CERTIFICATE' for label in certs) \
+            or chain.count('-----BEGIN ') != len(certs):
+        return '"certificate" must hold complete CERTIFICATE blocks only'
+    keys = _pem_labels(key)
+    if len(keys) != 1 or keys[0] not in _PEM_KEY_LABELS or key.count('-----BEGIN ') != 1:
+        return '"key" must hold exactly one private key'
+    for block in re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',
+                            chain, re.DOTALL):
+        proc = subprocess.run(['openssl', 'x509', '-noout'], input=block + '\n',
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            return 'a certificate in the chain cannot be read'
+    return None
+
+
+def chain_trust_problem(chain_path):
+    """Why the certificate is not one a browser would accept, or None."""
+    proc = subprocess.run(
+        ['openssl', 'verify', '-purpose', 'sslserver', '-untrusted', chain_path, chain_path],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if proc.returncode == 0:
+        return None
+    return ('the certificate is not trusted by this server: '
+            + (proc.stderr or proc.stdout).strip()[:200])
+
+
+def haproxy_load_problem(bundle_path):
+    """Why HAProxy would not load this bundle, or None."""
+    config = os.path.join(os.path.dirname(bundle_path), 'check.cfg')
+    with open(config, 'w') as fh:
+        fh.write('defaults\n    mode http\n    timeout connect 5s\n'
+                 '    timeout client 5s\n    timeout server 5s\n'
+                 f'frontend check\n    bind 127.0.0.1:1 ssl crt {bundle_path}\n')
+    status, message = validate_config_file(config)
+    if status == 'valid':
+        return None
+    return f'HAProxy cannot load this certificate and key ({status})'
+
+
+def unlisted_served_names(cert_names, listed, served):
+    """Names this edge serves that the certificate would answer for without
+    having been listed for this install."""
+    found = set()
+    for host in served:
+        if host in listed:
+            continue
+        if host.startswith('*.'):
+            if any(cert_name_covers(host, n) and n not in listed for n in cert_names):
+                found.add(host)
+        elif _cert_covers(cert_names, host):
+            found.add(host)
+    return sorted(found)
+
+
 def _overlaps_bundle(info, bundle_names):
     return any(_cert_covers(info['names'], b) for b in bundle_names) or \
         any(n in {b.lower() for b in bundle_names} for n in info['names'])
@@ -2555,67 +2651,170 @@ def install_carried_certificate():
             isinstance(n, str) and is_valid_domain(n) for n in extra):
         return refuse('"domains" must be a list of hostnames')
 
-    dest = os.path.join(SSL_CERTS_DIR, f'{domain}.pem')
-    os.makedirs(cert_staging_dir(), exist_ok=True)
+    problem = certificate_blocks_problem(chain, key)
+    if problem:
+        return refuse(problem)
+    domain = domain.lower()
+    listed = {domain, *(n.lower() for n in extra)}
     try:
-        with tempfile.TemporaryDirectory(dir=cert_staging_dir()) as tmp:
-            sources = []
-            for name, text in (('chain.pem', chain), ('key.pem', key)):
-                path = os.path.join(tmp, name)
-                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'w') as fh:
-                    fh.write(text)
-                sources.append(path)
-            info = read_cert_info(sources[0])
-            if info is None:
-                return refuse('the certificate cannot be read')
-            names = info['names']
-            if not _cert_covers(names, domain):
-                return refuse(f'the certificate does not cover {domain}')
-            current = read_cert_info(dest) if os.path.exists(dest) else None
-            if current and current['fingerprint'] != info['fingerprint']:
-                blockers = replacement_blockers(dest, names)
-                if blockers:
-                    return refuse(f'{domain}.pem is still the only valid certificate for '
-                                  f'{", ".join(blockers)}', 409, would_drop=blockers)
-                if (not is_carried(current) and current['not_after'] and info['not_after']
-                        and current['not_after'] > info['not_after']
-                        and all(_cert_covers(current['names'], n) for n in names)):
-                    return refuse(f'{domain}.pem already holds a valid certificate that '
-                                  'lasts longer and covers the same names', 409)
-            # Marked first: the mark does nothing until the .pem holds this
-            # certificate, and it must never be served unmarked.
-            os.makedirs(cert_carried_dir(), exist_ok=True)
-            with open(_carried_marker(info['fingerprint']), 'w'):
-                pass
-            publish_pem_bundle(dest, sources)
+        with config_lock():
+            return _install_carried(domain, listed, chain, key, refuse)
+    except ConfigError as e:
+        return refuse(str(e), e.status)
     except CertificatePublishError as e:
-        return refuse(str(e), 400)
+        return refuse(str(e))
     except OSError as e:
         return refuse(f'could not store the certificate: {e.strerror}', 500)
 
-    get_or_create_secret(_cert_sibling_dir('edge-reach-secret'))
-    hosts = [n for n in dict.fromkeys([domain, *extra]) if _cert_covers(names, n)]
 
-    def apply(cursor):
-        attached = []
-        for host in hosts:
-            cursor.execute('UPDATE domains SET ssl_enabled = 1, ssl_cert_path = ? '
-                           'WHERE domain = ?', (dest, host))
-            if cursor.rowcount:
-                attached.append(host)
-        return attached
+def _install_carried(domain, listed, chain, key, refuse):
+    """install_carried_certificate() under the config lock: every check, then
+    publish and commit, undone together if the commit fails."""
+    dest = os.path.join(SSL_CERTS_DIR, f'{domain}.pem')
+    os.makedirs(cert_staging_dir(), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cert_staging_dir()) as tmp:
+        sources = []
+        for name, text in (('chain.pem', chain), ('key.pem', key),
+                           ('bundle.pem', chain.rstrip('\n') + '\n' + key)):
+            path = os.path.join(tmp, name)
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'w') as fh:
+                fh.write(text.rstrip('\n') + '\n')
+            sources.append(path)
+        bundle = sources.pop()
+        info = read_cert_info(sources[0])
+        if info is None:
+            return refuse('the certificate cannot be read')
+        names = [n.lower() for n in info['names']]
+        if not _cert_covers(names, domain):
+            return refuse(f'the certificate does not cover {domain}')
+        ok, message = validate_pem_bundle(bundle)
+        problem = (None if ok else message) or chain_trust_problem(sources[0]) \
+            or haproxy_load_problem(bundle)
+        if problem:
+            return refuse(problem)
 
-    try:
-        attached = commit_change(apply, domain)
-    except ConfigError as e:
-        return refuse(str(e), e.status)
-    except Exception as e:
-        return refuse(str(e), 500)
+        served = _served_names()
+        if served is None:
+            return refuse('the domains on this edge cannot be read', 500)
+        unlisted = unlisted_served_names(names, listed, served)
+        if unlisted:
+            return refuse('the certificate also covers names served here that were not '
+                          f'listed: {", ".join(unlisted)}', 409, unlisted=unlisted)
+        hosts = sorted(h for h in listed if h in served and _cert_covers(names, h))
+        if not hosts:
+            return refuse('none of the listed names is both served here and on the '
+                          'certificate', 409)
+
+        current = read_cert_info(dest) if os.path.exists(dest) else None
+        if current and current['fingerprint'] != info['fingerprint']:
+            blockers = replacement_blockers(dest, names)
+            if blockers:
+                return refuse(f'{domain}.pem is still the only valid certificate for '
+                              f'{", ".join(blockers)}', 409, would_drop=blockers)
+            if (not is_carried(current) and current['not_after'] and info['not_after']
+                    and current['not_after'] > info['not_after']
+                    and all(_cert_covers(current['names'], n) for n in names)):
+                return refuse(f'{domain}.pem already holds a valid certificate that '
+                              'lasts longer and covers the same names', 409)
+
+        previous = None
+        if os.path.exists(dest):
+            with open(dest, 'rb') as fh:
+                previous = fh.read()
+        with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+            rows = conn.execute(
+                'SELECT ssl_enabled, ssl_cert_path, domain FROM domains WHERE lower(domain) IN '
+                f'({",".join("?" * len(hosts))})', hosts).fetchall()
+
+        def apply(cursor):
+            for host in hosts:
+                cursor.execute('UPDATE domains SET ssl_enabled = 1, ssl_cert_path = ? '
+                               'WHERE lower(domain) = ?', (dest, host))
+
+        # Marked first: the mark does nothing until the .pem holds this
+        # certificate, and it must never be served unmarked.
+        os.makedirs(cert_carried_dir(), exist_ok=True)
+        marker = _carried_marker(info['fingerprint'])
+        old_mark = None
+        if os.path.exists(marker):
+            with open(marker) as fh:
+                old_mark = fh.read()
+        published = False
+        try:
+            with open(marker, 'w') as fh:
+                json.dump({'pem': os.path.basename(dest), 'hosts': hosts}, fh)
+            get_or_create_secret(_cert_sibling_dir('edge-reach-secret'))
+            publish_pem_bundle(dest, sources)
+            published = True
+            commit_change(apply, domain)
+        except Exception as e:
+            _undo_carried(dest, previous if published else None,
+                          published and previous is None, marker, old_mark, rows)
+            if isinstance(e, (ConfigError, CertificatePublishError)):
+                raise
+            return refuse(f'the change could not be applied, nothing was kept: {e}', 500)
     log_operation('install_carried_certificate', True)
     return jsonify({'status': 'success', 'cert_path': dest, 'names': sorted(names),
                     'not_after': info['not_after'],
                     'fingerprint': info['fingerprint'].replace(':', ''),
-                    'attached': attached})
+                    'attached': hosts})
+
+
+def _undo_carried(dest, previous, delete_dest, marker, old_mark, rows):
+    """Put back what a failed install changed. Each step is tried on its own."""
+    def step(what, action):
+        try:
+            action()
+        except Exception as e:
+            logger.error('carried certificate: could not restore %s: %s', what, e)
+
+    def put_back():
+        fd, tmp = tempfile.mkstemp(dir=cert_staging_dir())
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(previous)
+        os.replace(tmp, dest)
+
+    def put_rows():
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.executemany('UPDATE domains SET ssl_enabled = ?, ssl_cert_path = ? '
+                             'WHERE domain = ?', rows)
+
+    def put_mark():
+        if old_mark is None:
+            os.remove(marker)
+        else:
+            with open(marker, 'w') as fh:
+                fh.write(old_mark)
+
+    if previous is not None:
+        step(dest, put_back)
+    elif delete_dest:
+        step(dest, lambda: os.remove(dest))
+    step('the domain rows', put_rows)
+    step('the mark', put_mark)
+    step('the reach secret', forget_stale_carried)
+
+
+@app.route('/api/certificates/carried/reach', methods=['GET'])
+@require_api_key
+def carried_reach_challenge():
+    """What to send to, and expect from, GET /.well-known/edge-reach/<nonce>
+    for a host holding a carried certificate. The secret stays here."""
+    host = (request.args.get('host') or '').lower()
+    nonce = request.args.get('nonce') or ''
+    if not (is_valid_domain(host) and '*' not in host and re.fullmatch(r'[0-9a-f]{32}', nonce)):
+        return jsonify({'status': 'error', 'message': 'host and a 32 hex nonce are required'}), 400
+    secret = edge_reach_secret()
+    hosts, _ = carried_state()
+    if not secret or not _cert_covers(hosts, host):
+        return jsonify({'status': 'error',
+                        'message': f'{host} holds no carried certificate'}), 404
+
+    def digest(kind):
+        return hashlib.sha256(f'{nonce}.{host}.{kind}.{secret}'.encode()).hexdigest()
+    return jsonify({'status': 'success', 'path': f'/.well-known/edge-reach/{nonce}',
+                    'header': 'X-Edge-Reach-Proof', 'proof': digest('q'),
+                    'answer': digest('a')})
 
 
 @app.route('/api/certificates/renew', methods=['POST'])
@@ -3994,11 +4193,10 @@ def get_or_create_cluster_secret():
     return get_or_create_secret(CLUSTER_SECRET_PATH)
 
 
-# Present only once a carried-over certificate has been installed. While it
-# is, the edge answers GET /.well-known/edge-reach/<nonce> with
-# sha256(nonce + secret): a caller that asks both this edge directly and a
-# public hostname learns whether the name's traffic arrives here, however many
-# proxies sit in between.
+# Present only while a carried-over certificate is installed. For the hosts
+# holding one, the edge answers GET /.well-known/edge-reach/<nonce> to a caller
+# that got the proof from this edge's API: asking through public DNS shows
+# whether the name's traffic arrives here, however many proxies sit between.
 def edge_reach_secret():
     try:
         with open(_cert_sibling_dir('edge-reach-secret')) as fh:
@@ -4006,6 +4204,19 @@ def edge_reach_secret():
     except OSError:
         return ''
     return value if re.fullmatch(r'[0-9a-f]{64}', value) else ''
+
+
+def edge_reach_render():
+    """The listener's view of the reach responder, or None to render nothing."""
+    secret = edge_reach_secret()
+    if not secret:
+        return None
+    hosts, _ = carried_state()
+    if not hosts:
+        return None
+    return {'secret': secret,
+            'exact': sorted(h for h in hosts if not h.startswith('*.')),
+            'suffixes': sorted(h[1:] for h in hosts if h.startswith('*.'))}
 
 
 def get_or_create_secret(path):
@@ -4688,7 +4899,7 @@ def build_config(cursor, leave_out=frozenset()):
     # Add Listener Block
     listener_block = template_env.get_template('hap_listener.tpl').render(
         crt_path = SSL_CERTS_DIR,
-        edge_reach_secret = edge_reach_secret(),
+        edge_reach = edge_reach_render(),
         coraza_spoe_backend = coraza_spoe_backend,
         suspension_enabled = suspension_enabled,
         default_splash = default_splash,
@@ -4787,6 +4998,7 @@ backend default-backend
 def generate_config():
     try:
         with config_lock(required=False):
+            forget_stale_carried()
             # Snapshot the last-known-good config BEFORE anything below touches a
             # file in /etc/haproxy. Everything this function writes (haproxy.cfg,
             # blocked_ips.map, coraza-spoe.cfg) is validated as one set by

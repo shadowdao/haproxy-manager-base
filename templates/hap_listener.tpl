@@ -309,11 +309,6 @@ frontend web
     acl edge_probe_host hdr(host),field(1,:),lower -m str localhost 127.0.0.1
     http-request return status 200 content-type text/plain string ok if is_edge_health edge_probe_host !{ ssl_fc }
     http-request return status 200 content-type text/plain string ok if { path / } edge_probe_host !{ ssl_fc }
-{%- if edge_reach_secret %}
-    # "Does this name's traffic arrive here?" (carried-over certificates).
-    # The answer is a hash of the request's nonce and a per-edge secret.
-    http-request return status 200 content-type text/plain hdr cache-control "no-store" lf-string "%[path,field(4,/),concat({{ edge_reach_secret }}),sha2(256),hex,lower]" if { path_beg /.well-known/edge-reach/ }
-{%- endif %}
 
     # Whitelist: let health checks, local, and trusted traffic bypass rate limits
     #
@@ -783,6 +778,24 @@ frontend web
 {%- endif %}
     http-request set-path /suspended if is_suspended_domain
     use_backend default-backend if is_suspended_domain
+{%- endif %}
+{%- if edge_reach %}
+
+    # "Does this name's traffic arrive here?" Only for hosts holding a
+    # carried-over certificate, only with a proof from this edge's API, and
+    # after the rate limits and blocks above.
+    acl edge_reach_path path_reg ^/[.]well-known/edge-reach/[0-9a-f]{32}$
+{%- if edge_reach.exact %}
+    acl edge_reach_host hdr(host),field(1,:),lower -m str {{ edge_reach.exact|join(' ') }}
+{%- endif %}
+{%- if edge_reach.suffixes %}
+    acl edge_reach_host hdr(host),field(1,:),lower -m end {{ edge_reach.suffixes|join(' ') }}
+{%- endif %}
+    http-request set-var(txn.er_host) hdr(host),field(1,:),lower if edge_reach_path edge_reach_host
+    http-request set-var(txn.er_want) path,field(4,/),concat(.,txn.er_host,.q.{{ edge_reach.secret }}),sha2(256),hex,lower if edge_reach_path edge_reach_host
+    http-request set-var(txn.er_got) req.fhdr(X-Edge-Reach-Proof),lower if edge_reach_path edge_reach_host
+    acl edge_reach_ok var(txn.er_got),strcmp(txn.er_want) eq 0
+    http-request return status 200 content-type text/plain hdr cache-control "no-store" lf-string "%[path,field(4,/),concat(.,txn.er_host,.a.{{ edge_reach.secret }}),sha2(256),hex,lower]" if edge_reach_path edge_reach_host edge_reach_ok !is_blocked_ip{% if suspension_enabled %} !is_suspended_domain{% endif %}
 {%- endif %}
 {%- for name in unbuilt_exact %}
     http-request set-var(txn.unbuilt) bool(true) if { req.hdr(host),field(1,:),lower -m str {{ name }} }

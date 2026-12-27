@@ -459,16 +459,30 @@ Authorization: Bearer your-api-key
  "not_after": 1800000000, "fingerprint": "..."}
 ```
 
-It is refused (409) if it would drop a name the file at that path already serves.
+The certificate must be trusted by the system trust store (self-signed ones are
+refused), HAProxy must be able to load it, and every name this edge serves that
+it covers must be listed in `domain`/`domains`. It is also refused (409) if it
+would drop a name the file at that path already serves. If the change cannot be
+applied, the previous file is put back.
+
 While it is valid, no certificate with fewer of this edge's names is published
 over it (API requests answer 409 with `would_drop`; the renewal and sync scripts
 skip it). `GET /health` lists `carried_certificates` among the capabilities.
 
-Once a certificate has been installed this way the edge also answers
-`GET /.well-known/edge-reach/<nonce>` over HTTP and HTTPS with
-`sha256(nonce + secret)`, so a controller can ask for the same nonce locally and
-through public DNS to see whether a name's traffic arrives here. Edges that never
-use the endpoint render the same configuration as before.
+#### Checking that a name's traffic arrives here
+
+```bash
+GET /api/certificates/carried/reach?host=example.com&nonce=<32 hex>
+Authorization: Bearer your-api-key
+# {"path": "/.well-known/edge-reach/<nonce>", "header": "X-Edge-Reach-Proof",
+#  "proof": "...", "answer": "..."}
+```
+
+Request `path` through the public name with that header: the answer matches only
+if the request arrived at this edge. It is served only for hosts holding a
+carried certificate, only with the proof, and after the block and rate limit
+rules. Edges with no carried certificate render the same configuration as
+before.
 
 ## Certificate Renewal
 
