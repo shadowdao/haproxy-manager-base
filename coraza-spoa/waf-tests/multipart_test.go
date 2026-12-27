@@ -55,29 +55,23 @@ func profiles(t *testing.T) map[string]func(req) verdict {
 	}
 }
 
-// The hole, measured: without 209630-640 the filename* part is a FILE to
-// Coraza, so the RCE payload in it is not inspected (PHP reads it as a field).
-func TestFilenameStarIsTheBypass(t *testing.T) {
+// A part named only by filename* is a form field to PHP. Coraza inspects it as
+// one since 3.9.0 (it used to file it as an upload), so the CRS rules see the
+// value, and a harmless value is still denied as a parser differential.
+func TestFilenameStarPartIsInspected(t *testing.T) {
 	w := getWAF(t, true, false)
-	plain := run(w, mpReq("www.example.com", "/contact.php", mpType,
-		mpPart(`Content-Disposition: form-data; name="msg"`, rcePayload)))
-	// A promoted 932xxx rule flips the engine On; 949110 then does the deny.
+	const cd = `Content-Disposition: form-data; name="msg"; filename*=UTF-8''x.txt`
+	star := run(w, mpReq("www.example.com", "/contact.php", mpType, mpPart(cd, rcePayload)))
 	hit932 := false
-	for id := range plain.matched {
+	for id := range star.matched {
 		hit932 = hit932 || (id >= 932100 && id <= 932999)
 	}
-	if !plain.blocked || !hit932 {
-		t.Fatalf("control: plain field with RCE payload should be denied via 932xxx, got blocked=%v rule %d matched %v", plain.blocked, plain.rule, plain.ids())
+	if !star.blocked || !hit932 {
+		t.Errorf("filename* part: want the value inspected and denied, got blocked=%v rule %d matched %v", star.blocked, star.rule, star.ids())
 	}
-	star := run(w, mpReq("www.example.com", "/contact.php", mpType,
-		mpPart(`Content-Disposition: form-data; name="msg"; filename*=UTF-8''x.txt`, rcePayload)))
-	for id := range star.matched {
-		if id >= 932100 && id <= 932999 {
-			t.Errorf("filename* part: 932xxx (%d) inspected the value; the premise of this test is gone", id)
-		}
-	}
-	if !star.blocked || !isDifferentialRule(star.rule) {
-		t.Errorf("filename* part: want a 2096xx differential deny, got blocked=%v rule %d matched %v", star.blocked, star.rule, star.ids())
+	benign := run(w, mpReq("www.example.com", "/contact.php", mpType, mpPart(cd, "hello")))
+	if !benign.blocked || !isDifferentialRule(benign.rule) {
+		t.Errorf("benign filename* part: want a 2096xx differential deny, got blocked=%v rule %d matched %v", benign.blocked, benign.rule, benign.ids())
 	}
 }
 
@@ -457,7 +451,8 @@ func TestMultipartStrictLogMode(t *testing.T) {
 				continue
 			}
 			if v.blocked {
-				continue // a stock rule got there first; nothing to say about 2096xx
+				logged++ // a stock rule got there first (200003 catches these since Coraza 3.9.0)
+				continue
 			}
 			if !v.matched[c.rule] && !(c.rule != 209640 && v.matched[209640]) {
 				t.Errorf("%s %s: rule %d not logged, matched %v", p.label, c.name, c.rule, v.ids())
@@ -497,7 +492,12 @@ func TestMultipartStrictDenyMode(t *testing.T) {
 		own := 0
 		for name, c := range raw {
 			r := req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: c.body,
-				headers: map[string]string{"X-WHP-WAF-Body": "complete"}}
+				headers: map[string]string{"X-WHP-WAF-Body": "partial"}}
+			// Partial: since Coraza 3.9.0 the parser itself flags most shapes,
+			// so on a complete body 209640 denies before the raw-body rules.
+			if c.rule == 209649 {
+				continue // a cut body has no close: never denied for it
+			}
 			v := run(p.w, r)
 			if !v.blocked {
 				t.Errorf("%s %s: not blocked, matched %v", p.label, name, v.ids())
@@ -512,7 +512,8 @@ func TestMultipartStrictDenyMode(t *testing.T) {
 				}
 			}
 		}
-		if own < len(raw)/2 {
+		// Under SecRuleEngine On the stock rule 200003 denies first.
+		if p.label == "1/image" && own < len(raw)/2 {
 			t.Errorf("%s: only %d of %d shapes denied by their own rule", p.label, own, len(raw))
 		}
 	}
@@ -520,8 +521,47 @@ func TestMultipartStrictDenyMode(t *testing.T) {
 		directives(true, false)+"\nSecRuleUpdateActionById 209646 \"ctl:ruleEngine=DetectionOnly\"\n")
 	b := raw["part after close"].body
 	v := run(demoted, req{host: "www.example.com", uri: "/contact.php", ctype: mpType, body: b,
-		headers: map[string]string{"X-WHP-WAF-Body": "complete"}})
+		headers: map[string]string{"X-WHP-WAF-Body": "partial"}})
 	if v.blocked || !v.matched[209646] {
 		t.Errorf("209646 demoted to DetectionOnly: blocked=%v by %d, matched=%v; want logged only", v.blocked, v.rule, v.matched[209646])
+	}
+}
+
+// Parts are counted from MULTIPART_NAME, one per part. ARGS_POST and FILES can
+// hold more than one value for a part (a second reading of its filename), which
+// must not look like a part without a Content-Disposition.
+func TestPartCountIsPerPart(t *testing.T) {
+	w := getWAF(t, true, false)
+	for name, cd := range map[string]string{
+		"windows path":  `Content-Disposition: form-data; name="f"; filename="C:\Users\jane\a.png"`,
+		"escaped quote": `Content-Disposition: form-data; name="f"; filename="a \"b\".png"`,
+		"dotted name":   `Content-Disposition: form-data; name="user.avatar"; filename="a.png"`,
+	} {
+		v := run(w, mpReq("www.example.com", "/upload.php", mpType, mpPart(cd, "x")))
+		if v.matched[209639] {
+			t.Errorf("%s: 209639 matched %v", name, v.where[209639])
+		}
+	}
+}
+
+// A body the edge cut is not malformed for ending early, but the same bytes
+// stamped complete are, and other defects in a cut body are still flagged.
+func TestCutBodyIsNotAStrictError(t *testing.T) {
+	w := getWAF(t, true, false)
+	cut := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.jpg\"\r\n\r\n" + strings.Repeat("x", 4096)
+	for name, body := range map[string]string{"mid part": cut, "mid boundary": cut + "\r\n--X"} {
+		for stamp, want := range map[string]bool{"partial": false, "complete": true} {
+			v := run(w, req{host: "www.example.com", uri: "/upload.php", ctype: mpType, body: body,
+				headers: map[string]string{"X-WHP-WAF-Body": stamp}})
+			if v.matched[200003] != want {
+				t.Errorf("%s stamped %s: 200003 matched=%v, want %v", name, stamp, v.matched[200003], want)
+			}
+		}
+	}
+	bad := "--XB\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + strings.Repeat("x", 4096)
+	v := run(w, req{host: "www.example.com", uri: "/upload.php", ctype: mpType, body: bad,
+		headers: map[string]string{"X-WHP-WAF-Body": "partial"}})
+	if !v.matched[200003] {
+		t.Errorf("cut body with a transfer encoding: 200003 not matched, matched %v", v.ids())
 	}
 }

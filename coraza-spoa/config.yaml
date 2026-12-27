@@ -57,7 +57,27 @@ applications:
       # trees that could not be sampled. Depth 64 itself costs ~21 ms.
       SecRequestBodyJsonDepthLimit 64
 
-      Include @crs-setup.conf.example
+      # Argument-count limit. The recommended file Included above sets 1000 and
+      # denies past it (200004/200005), but under DetectionOnly those only log,
+      # and arguments past the limit are not inspected. 65536 =
+      # SecRequestBodyLimit / 2: no body we accept can reach it (a value takes at
+      # least two bytes), so every argument is inspected. It also covers
+      # multipart fields and XML values. Must stay AFTER the Include.
+      SecArgumentsLimit 65536
+
+      # Defense in depth: if arguments were ever dropped, Coraza did not see the
+      # whole request. 209620 switches the engine on in enforce mode
+      # (tx.whp_enforce_mode, set in phase 1 by WHP's local-overrides.conf),
+      # 209621 denies; in detect_only it only logs.
+      SecRule TX:whp_enforce_mode "@eq 1" \
+          "id:209620,phase:2,pass,nolog,t:none,chain"
+      SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
+          "t:none,ctl:ruleEngine=On"
+      SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
+          "id:209621,phase:2,deny,status:400,log,t:none,msg:'Argument limit reached: arguments were dropped uninspected',tag:'whp/coraza-arguments-limit',ctl:auditEngine=On"
+
+      # CRS long-term-support line (4.25.x); "@owasp_crs" would be the newest CRS.
+      Include @crs-setup-lts.conf.example
 
       # Runtime-managed PRE-CRS exclusions written by WHP UI. Empty by default.
       # Loaded BEFORE the CRS rules so per-host ctl:ruleRemoveById exemptions
@@ -71,7 +91,7 @@ applications:
       # must also run before the CRS rules they exempt. See the file header.
       Include /etc/coraza/app-exclusions.conf
 
-      Include @owasp_crs/*.conf
+      Include @owasp_crs_lts/*.conf
 
       # WHP-specific overrides — day-one enforce list, plus tuning for
       # the customer mix (WordPress, WooCommerce, Divi). Read this file

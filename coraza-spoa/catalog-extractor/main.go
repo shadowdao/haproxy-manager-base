@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	crs "github.com/corazawaf/coraza-coreruleset/v4"
+	crs "github.com/corazawaf/coraza-coreruleset/lts/v4"
 )
 
 type Rule struct {
@@ -53,7 +53,8 @@ func main() {
 				continue
 			}
 			id, _ := strconv.Atoi(m[1])
-			r := Rule{ID: id, File: path}
+			// Keep the catalog's file names as they were before the LTS alias.
+			r := Rule{ID: id, File: strings.Replace(path, "@owasp_crs_lts/", "@owasp_crs/", 1)}
 			if mm := msgRe.FindStringSubmatch(line); mm != nil {
 				r.Msg = mm[1]
 			}

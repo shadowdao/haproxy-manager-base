@@ -10,7 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
+	corazaconf "github.com/corazawaf/coraza-coreruleset/coraza/v3"
+	lts "github.com/corazawaf/coraza-coreruleset/lts/v4"
 	"github.com/corazawaf/coraza/v3"
 	"github.com/jcchavezs/mergefs"
 	"github.com/jcchavezs/mergefs/io"
@@ -58,10 +59,10 @@ SecRequestBodyLimit 131072
 SecRequestBodyInMemoryLimit 131072
 SecRequestBodyLimitAction ProcessPartial
 SecRequestBodyJsonDepthLimit 64
-Include @crs-setup.conf.example
+Include @crs-setup-lts.conf.example
 %s
 %s
-Include @owasp_crs/*.conf
+Include @owasp_crs_lts/*.conf
 Include %s
 %s
 SecRuleEngine DetectionOnly
@@ -130,7 +131,7 @@ func buildWAFWithStrictDirectives(t *testing.T, val string, unset bool, dirs str
 	}
 	w, err := coraza.NewWAF(coraza.NewWAFConfig().
 		WithDirectives(dirs).
-		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
+		WithRootFS(mergefs.Merge(lts.FS, corazaconf.FS, io.OSFS)))
 	if err != nil {
 		t.Fatalf("WAF build failed: %v", err)
 	}
@@ -155,7 +156,7 @@ func getWAF(t *testing.T, withExcl, enforce bool) coraza.WAF {
 	}
 	w, err := coraza.NewWAF(coraza.NewWAFConfig().
 		WithDirectives(directives(withExcl, enforce)).
-		WithRootFS(mergefs.Merge(coreruleset.FS, io.OSFS)))
+		WithRootFS(mergefs.Merge(lts.FS, corazaconf.FS, io.OSFS)))
 	if err != nil {
 		t.Fatalf("WAF build failed: %v", err)
 	}
