@@ -47,7 +47,11 @@ LABEL org.opencontainers.image.title="haproxy-manager-base" \
 # Debian trixie will not take it. See docs/go-port/haproxy-edge-upgrade-and-logging.md
 # in the WHP repo for the version evidence and the rollout plan.
 #
-# Series: 3.2 (LTS, supported to 2030-Q2). Its trixie package is built with
+# Series: 3.4 (LTS, supported to 2031-Q2) since 2026.12.17; what changes for
+# operators is in docs/upgrade-haproxy-3.4.md. The notes on the 3.2 choice are
+# kept: they explain what the series and the package have to satisfy.
+#
+# 3.2 (LTS, supported to 2030-Q2): its trixie package is built with
 # USE_QUIC=1 against the system OpenSSL 3.5.x NATIVE QUIC API (depends on
 # libssl3t64 >= 3.5.1), so no USE_QUIC_OPENSSL_COMPAT layer. (3.0.x upstream
 # has no trixie packages and would need a source build.)
@@ -70,8 +74,8 @@ LABEL org.opencontainers.image.title="haproxy-manager-base" \
 # The repo signing key is COMMITTED (keys/haproxy-debian-net/, Vincent Bernat,
 # fingerprint AEF2 3487 66F3 71C6 89A7 3600 95A4 2FE8 3535 25F9) and used with
 # signed-by, never fetched at build time. The fingerprint is asserted below.
-ARG HAPROXY_UPSTREAM=3.2
-ARG HAPROXY_EXACT=3.2.31-1~bpo13+1
+ARG HAPROXY_UPSTREAM=3.4
+ARG HAPROXY_EXACT=3.4.11-1~bpo13+1
 # OPTIONAL internal package cache, e.g. --build-arg PKG_CACHE=https://192.168.1.40
 # (CT130 pkg-cache, https only; CI sets it only after probing the cache with the
 # pinned CA). Unset = the upstream Debian repositories, exactly as before. The
@@ -96,12 +100,13 @@ RUN /usr/local/sbin/pkg-cache-repos.sh apt && \
     apt update -y && \
     pin="${HAPROXY_EXACT}" && \
     printf 'Package: haproxy\nPin: version %s\nPin-Priority: 1001\n' "${pin}" > /etc/apt/preferences.d/haproxy-upstream-pin && \
-    apt install socat haproxy cron certbot curl jq net-tools -y && apt-mark hold haproxy && \
+    apt install socat haproxy systemd-standalone-sysusers cron certbot curl jq net-tools -y && apt-mark hold haproxy && \
     rm -f /etc/apt/preferences.d/haproxy-upstream-pin && \
     deb_ver="$(dpkg-query -W -f='${Version}' haproxy)" && \
     [ "${deb_ver}" = "${HAPROXY_EXACT}" ] || { echo "FATAL: installed haproxy '${deb_ver}' is not the pinned '${HAPROXY_EXACT}' (repo unreachable, or the pin did not match)" >&2; exit 1; } && \
     case "${deb_ver}" in "${HAPROXY_UPSTREAM}".*) ;; *) echo "FATAL: installed haproxy ${deb_ver} is not series ${HAPROXY_UPSTREAM}" >&2; exit 1;; esac && \
     haproxy -v | head -n1 | grep -F "version ${HAPROXY_UPSTREAM}." && \
+    if dpkg-query -W -f='${Status}' systemd 2>/dev/null | grep -q 'install ok installed'; then echo "FATAL: the full systemd package got into the image" >&2; exit 1; fi && \
     haproxy -vv | grep -E 'USE_QUIC=1|\+QUIC ' >/dev/null && \
     if haproxy -vv | grep -q 'USE_QUIC_OPENSSL_COMPAT=1'; then echo "FATAL: QUIC compat layer build, expected native OpenSSL QUIC" >&2; exit 1; fi && \
     mkdir -p /haproxy && { haproxy -v | head -n1; echo "package ${deb_ver}"; } > /haproxy/HAPROXY_VERSION && \
@@ -184,12 +189,14 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-cert-write-safety.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-body-inspection.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-client-abort.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-upgrade-compat.py \
  && python3 /haproxy/scripts/test-gunicorn-socket-timeouts.py \
  && python3 /haproxy/scripts/test-gunicorn-access-logging.py \
  && python3 /haproxy/scripts/validate-rendered-config.py
 # No core dump may ship: deleting one in a LATER layer would leave it in the
 # layer that wrote it, so fail here and fix whatever crashed.
-RUN if ls /haproxy/core* >/dev/null 2>&1; then echo "FATAL: core dump(s) in /haproxy:" >&2; ls -l /haproxy/core* >&2; exit 1; fi
+RUN python3 /haproxy/scripts/check-no-core-dumps.py /
 # Create log directories
 RUN mkdir -p /var/log/haproxy && touch /var/log/haproxy-manager.log /var/log/haproxy-manager-errors.log
 RUN chmod 755 /var/log/haproxy-manager.log /var/log/haproxy-manager-errors.log

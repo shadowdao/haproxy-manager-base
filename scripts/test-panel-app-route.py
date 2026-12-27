@@ -332,8 +332,12 @@ def recorder(seen, name, held=None, release=None):
                 self.close_connection = True
                 return
             length = int(self.headers.get('content-length') or 0)
-            seen.append({'method': self.command, 'path': self.path,
-                         'headers': self.headers, 'body': self.rfile.read(length)})
+            # Recorded as soon as the headers are in: a request forwarded with
+            # a body that never completes must still show in `seen`.
+            entry = {'method': self.command, 'path': self.path,
+                     'headers': self.headers, 'body': None}
+            seen.append(entry)
+            entry['body'] = self.rfile.read(length)
             body = name.encode()
             self.send_response(401 if self.path == '/mcp' else 200)
             # Like the panel: the turn-on probe is answered only with the proof.
@@ -987,13 +991,15 @@ class Live(Rendered):
     def test_body_limit(self):
         self.start()
         post = lambda body, **kw: self.req('/mcp', 'POST', body=body, **kw)[0]  # noqa: E731
-        self.assertEqual(post(b'x' * 12288), 401)
-        self.assertEqual(self.seen[-1]['body'], b'x' * 12288)
-        self.assertEqual(post(b'x' * 12289), 413)
+        # With a Content-Length: 64 KB, in a large buffer.
+        for size in (12288, 12289, 30000, 65536):
+            self.assertEqual(post(b'x' * size), 401, size)
+            self.assertEqual(self.seen[-1]['body'], b'x' * size)
+        self.assertEqual(post(b'x' * 65537), 413)
         self.assertEqual(post(b'x' * 100000), 413)
-        # Bigger headers leave less room: refused, never streamed to the panel.
-        self.assertEqual(post(b'x' * 12000, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 413)
-        self.assertEqual(len(self.seen), 1)
+        # Request headers do not eat into it.
+        self.assertEqual(post(b'x' * 65536, headers=[('Authorization', 'Bearer ' + 'a' * 5000)]), 401)
+        self.assertEqual(len(self.seen), 5)
 
     def test_content_length_cannot_wrap(self):
         # req.hdr_val is signed 32-bit: 2^32+5 reads as 5. No WAF here, so
@@ -1042,6 +1048,56 @@ class Live(Rendered):
             self.assertEqual(self.held + self.seen, [], 'reached the panel, k=%d' % k)
             self.assertEqual(answer, b'HTTP/1.1 413', k)
 
+    def test_large_bodies_in_flight_per_client(self):
+        self.patch(PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=20000, length=60000, streams=10)
+        time.sleep(1)
+        conn.pump(0.1)
+        self.others_still_served()
+        # another client still gets a large request through
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000, source='127.0.0.6')[0], 401)
+        self.assertEqual(sorted(conn.wait(10, 20)), [408] * 4 + [429] * 6)
+
+    def test_large_bodies_in_flight_total(self):
+        self.patch(PANEL_APP_LARGE_LIMIT=3, PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''})
+        conn = self.attack(sent=20000, length=60000, streams=4)
+        time.sleep(1)
+        conn.pump(0.1)
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000, source='127.0.0.6')[0], 503)
+        self.others_still_served()   # small requests are not counted
+        self.assertEqual(sorted(conn.wait(4, 20)), [408] * 3 + [503])
+
+    def test_blocked_address_takes_no_large_buffer_slot(self):
+        self.patch(PANEL_APP_LARGE_LIMIT=3, PANEL_APP_LARGE_BODY_TIMEOUT='4s')
+        self.start(env={'HAPROXY_CORAZA_SPOE_BACKEND': ''}, blocked=['127.0.0.2'])
+        self.attack(sent=20000, length=60000, streams=4)     # from 127.0.0.2
+        time.sleep(1)
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 30000,
+                                  source='127.0.0.6')[0], 401)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_body_and_large_headers_together(self):
+        # Bodies just under one buffer, pushed over it by the headers.
+        self.start()
+        for size in (9000, 12000, 12288, 13000):
+            for padding in (100, 3000, 5000, 9000):
+                with self.subTest(body=size, headers=padding):
+                    body = b'x' * size
+                    self.assertEqual(self.req('/mcp', 'POST', body=body,
+                                              headers=[('X-Pad', 'h' * padding)])[0], 401)
+                    self.assertEqual(self.seen[-1]['body'], body)
+
+    def test_no_large_buffer_means_refused_not_truncated(self):
+        # As when a large buffer cannot be allocated: wait-for-body returns
+        # with a full regular buffer, and only the length check is left.
+        render = self.render
+        self.render = lambda: render().replace(' use-large-buffer', '')
+        self.start()
+        self.assertEqual(self.req('/mcp', 'POST', body=b'x' * 40000)[0], 413)
+        self.assertEqual(self.seen, [])
+
     def test_slow_but_complete_body_is_forwarded_whole(self):
         self.start()
         sock = self.hold('127.0.0.2')  # a complete one first, for comparison
@@ -1070,6 +1126,11 @@ class Live(Rendered):
         self.assertRegex(cfg, r'server panel .* maxconn 56 maxqueue 64')
         self.assertIn('timeout queue 5s', cfg.split('\nbackend edge-panel-app')[1])
         self.assertIn('http-request wait-for-body time 10s ', cfg)
+        self.assertIn('\n    tune.bufsize.large 98304\n', cfg)
+        # the header is rendered again for the route: settings must survive
+        self.assertIn('\n    mworker-max-reloads 30\n', cfg)
+        # An unsized body must stay below ONE regular buffer (16 KB).
+        self.assertLessEqual(hm.PANEL_APP_MAX_BODY_UNSIZED, 12288)
 
     def test_ipv6_is_limited_per_64(self):
         self.patch(PANEL_APP_RATE_LIMIT=5)

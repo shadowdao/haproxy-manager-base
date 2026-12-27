@@ -14,6 +14,9 @@ docker run -d -p 80:80 -p 443:443 -p 443:443/udp -p 8000:8000 -v lets-encrypt:/e
 
 ## Custom Templates
 
+**Upgrading to HAProxy 3.4 (2026.12.17):** check your templates first, see
+[docs/upgrade-haproxy-3.4.md](docs/upgrade-haproxy-3.4.md).
+
 A domain's `template_override` names a backend template, without the `.tpl`
 suffix. Put your own templates in a folder on the host and mount it at
 `/haproxy/custom-templates`, as the `docker run` examples here do:
@@ -516,6 +519,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `HAPROXY_API_KEY` | API key for authentication (optional) | None (no auth) |
+| `HAPROXY_MAX_RELOADS` | Reloads an old worker may survive (while connections are still open on it) before it is killed; 1-1000. See docs/upgrade-haproxy-3.4.md | `30` |
 | `HAPROXY_CUSTOM_TEMPLATE_DIR` | Folder inside the container searched for `template_override` templates after the built-in ones. See "Custom Templates" | `/haproxy/custom-templates` |
 | `HAPROXY_DEFAULT_PAGE_TITLE` | Title for the default page | Site Not Configured |
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |
@@ -615,10 +619,13 @@ For that exact host (case and port ignored), then `GET /api/regenerate`:
 - At most 56 connections to the panel in total (64 more may wait 5 s, then
   503): the panel allows 64 from the edge's one address.
 - `multipart/*` request bodies are refused (400).
-- The body is buffered whole before the panel is contacted: at most 12 KB (413;
-  less if the URL and headers are unusually large) and within 10 s (408). A
-  stalled upload never reaches the panel. A `Content-Length` of more than five
-  digits is refused (413).
+- The body is buffered whole before the panel is contacted, within 10 s (408):
+  at most 64 KB with a `Content-Length` (413), 12 KB without one (413; less if
+  the URL and headers are unusually large). Bodies over 12 KB use HAProxy's
+  large buffers (`tune.bufsize.large`, this route only) and at most 128 of them
+  are in flight at once (503), 4 per client (429); they have 5 s to arrive. A
+  `Content-Length` of more than five digits is refused (413). A stalled upload
+  never reaches the panel.
 - Only `GET`, `HEAD`, `POST`, `DELETE` and `OPTIONS` are passed on; any other
   method on the proxied paths gets 405.
 - With the WAF on, `option http-buffer-request` waits first: a stalled upload

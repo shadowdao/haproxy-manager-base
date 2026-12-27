@@ -135,6 +135,30 @@ global
     tune.h2.fe.max-total-streams 2000
     tune.h2.fe.glitches-threshold 50
 
+    # --- Keep 3.2 behaviour where 3.3/3.4 changed a global default ----------
+    # An old worker lives on while it still has connections, and each costs
+    # memory (~25 MB on a one-thread edge with ~90 backends, more with more
+    # threads), so their number is bounded: a worker is killed once it has
+    # survived this many reloads, cutting whatever it still carries. 3.2 had
+    # NO limit; 3.4 defaults to 50. 30 x 25 MB fits beside the running edge in
+    # 1 GB. A count, not a time: a 1 h WebSocket/SSE session survives unless
+    # there are more than this many reloads during it. HAPROXY_MAX_RELOADS
+    # changes it. No `hard-stop-after`: it would cut long sessions by age.
+    mworker-max-reloads {{ max_reloads | default(30, true) }}
+    # 3.3 made DNS IPv6 depend on a route being proven; accept both as before.
+    dns-accept-family ipv4,ipv6
+    # 3.4 changed the CPU policy and split threads into groups of 16.
+    cpu-policy first-usable-node
+    max-threads-per-group 64
+
+{%- if large_bufsize %}
+
+    # Large buffers (3.4), used ONLY by `wait-for-body ... use-large-buffer`
+    # on the panel app route (hap_listener.tpl). Regular buffers, and so every
+    # other site and the WAF, keep tune.bufsize.
+    tune.bufsize.large {{ large_bufsize }}
+{%- endif %}
+
     # Stats persistence for zero-downtime reloads
     stats-file /var/lib/haproxy/stats.dat
 {%- if coraza_spoe_backend %}
@@ -231,7 +255,19 @@ defaults
     # +50% jitter; ~50s typical); a recovered one is back UP in about the
     # same (downinter <= 45s, then one more at fastinter). Servers without `check` are unaffected.
     # The Coraza SPOA server sets its own fast timing (hap_coraza_spoa_backend.tpl).
-    default-server          inter 30s fastinter 10s downinter 30s rise 2 fall 3
+    default-server          inter 30s fastinter 10s downinter 30s rise 2 fall 3 no-sni-auto no-check-sni-auto
+
+    # --- Keep 3.2 behaviour where 3.3/3.4 changed a default -----------------
+    # abortonclose became the default for HTTP backends and TLS listeners.
+    # With it, a client that sends its request and closes (or half-closes) at
+    # once interrupts the SPOE call to Coraza: the WAF fails open and the
+    # request is STILL sent to the backend (measured on 3.4.11: an enforced
+    # payload reached the server uninspected). Do not remove this line.
+    no option abortonclose
+    # 3.3 made `random` the default balance algorithm.
+    balance roundrobin
+    # (3.3 also sends the request's Host as SNI to `ssl` servers and in health
+    # checks; `no-sni-auto no-check-sni-auto` on default-server above stops it.)
     timeout tarpit          10s  # Tarpit delay for low-level scanners (before silent-drop)
     maxconn                 3000
 

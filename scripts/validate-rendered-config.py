@@ -411,7 +411,7 @@ def assert_scenario_branches(scenario_name, config_path, env_overrides):
                      env_overrides.get('HAPROXY_NBTHREAD') == '1'),
         # Health-check timing is unconditional: every scenario carries it.
         'check-timing': ('\n    default-server          inter 30s fastinter 10s '
-                         'downinter 30s rise 2 fall 3\n', True),
+                         'downinter 30s rise 2 fall 3 no-sni-auto no-check-sni-auto\n', True),
         'spread-checks': ('\n    spread-checks 50\n', True),
         'custom-template': ('\nbackend custom-site-backend\n', True),
         'unbuilt-under-wildcard': ('use_backend default-backend if unbuilt_host', True),
