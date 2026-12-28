@@ -115,6 +115,7 @@ SKIPPED = [
     # normalised before the check; the backend receives the normalised form
     ('//wp-content//a.css', 'GET', [], b''),
     ('/wp-content/%61.css', 'GET', [], b''),
+    ('/wp-content/a.css', 'GET', [('X-Pad%d' % i, 'a' * 2000) for i in range(4)], b''),
 ]
 
 INSPECTED = [(t, 'GET', [], b'') for t in (
@@ -140,6 +141,10 @@ INSPECTED = [(t, 'GET', [], b'') for t in (
     ('/wp-content/a.css', 'GET', [('Content-Length', '0')], b''),
     ('/wp-content/a.css', 'GET', [('Transfer-Encoding', 'chunked')], b'3\r\na=1\r\n0\r\n\r\n'),
     ('/wp-content/a.css', 'GET', [('Connection', 'upgrade'), ('Upgrade', 'websocket')], b''),
+    # Too large a head to know that no body follows: headers, then path.
+    ('/wp-content/a.css', 'GET', [('X-Pad%d' % i, 'a' * 2500) for i in range(5)], b''),
+    ('/wp-content/' + 'a/' * 6200 + 'a.css', 'GET', [], b''),
+    ('/wp-content/' + 'a/' * 3000 + 'a.css', 'GET', [('X-Pad%d' % i, 'a' * 2100) for i in range(3)], b''),
 ]
 
 
