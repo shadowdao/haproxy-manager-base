@@ -4257,6 +4257,10 @@ def build_config(cursor, leave_out=frozenset()):
     # are in hap_listener.tpl). Off = the config is unchanged.
     skip_static_raw = os.environ.get('HAPROXY_CORAZA_SKIP_STATIC', '').strip().lower()
     coraza_skip_static = skip_static_raw in ('1', 'true', 'yes', 'on')
+    # Opt-in: with the WAF on, refuse a request whose headers leave no room
+    # for its body in the inspection buffer (see hap_listener.tpl).
+    deny_unseen_raw = os.environ.get('HAPROXY_CORAZA_DENY_UNSEEN_BODY', '').strip().lower()
+    coraza_deny_unseen_body = deny_unseen_raw in ('1', 'true', 'yes', 'on')
 
     # Optional site-suspension routing. When HAPROXY_SUSPENSION_ENABLED is
     # set (any truthy value), the frontend gets an ACL that rewrites the
@@ -4486,6 +4490,7 @@ def build_config(cursor, leave_out=frozenset()):
         crt_path = SSL_CERTS_DIR,
         coraza_spoe_backend = coraza_spoe_backend,
         coraza_skip_static = coraza_skip_static,
+        coraza_deny_unseen_body = coraza_deny_unseen_body,
         suspension_enabled = suspension_enabled,
         default_splash = default_splash,
         http3_disabled = http3_disabled,
