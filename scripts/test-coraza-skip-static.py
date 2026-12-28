@@ -62,9 +62,18 @@ class Template(unittest.TestCase):
         for line in added:
             self.assertRegex(line, r'waf_static|str\(skip\)')
 
+    def test_head_is_measured_as_received(self):
+        lines = live_lines(render(coraza_skip_static=True))
+        measured = next(i for i, l in enumerate(lines)
+                        if 'set-var(txn.waf_static_head_len)' in l)
+        for needle in ('http-request normalize-uri', 'http-request del-header',
+                       'http-request set-path'):
+            self.assertLess(measured, next(i for i, l in enumerate(lines)
+                                           if l.startswith(needle)), needle)
+
     def test_edge_blocks_and_limits_run_before_the_skip(self):
         lines = live_lines(render(coraza_skip_static=True, suspension_enabled=True))
-        first = next(i for i, l in enumerate(lines) if 'waf_static' in l)
+        first = next(i for i, l in enumerate(lines) if 'set-var(txn.waf_static) ' in l)
         for needle in ('is_blocked', 'deny_status 429', 'multipart-without-content-length'):
             self.assertLess(next(i for i, l in enumerate(lines) if needle in l), first, needle)
 
@@ -145,6 +154,10 @@ INSPECTED = [(t, 'GET', [], b'') for t in (
     ('/wp-content/a.css', 'GET', [('X-Pad%d' % i, 'a' * 2500) for i in range(5)], b''),
     ('/wp-content/' + 'a/' * 6200 + 'a.css', 'GET', [], b''),
     ('/wp-content/' + 'a/' * 3000 + 'a.css', 'GET', [('X-Pad%d' % i, 'a' * 2100) for i in range(3)], b''),
+    # Bytes that are gone by the time the skip is decided still count:
+    # merged slashes, and a header this edge strips.
+    ('/' * 13000 + 'wp-content/a.css', 'GET', [], b''),
+    ('/wp-content/a.css', 'GET', [('X-Forwarded-For', 'a' * 2600)] * 5, b''),
 ]
 
 
@@ -162,6 +175,7 @@ class Behaviour(unittest.TestCase):
         assert HAPROXY, 'REQUIRE_REAL_HAPROXY set but no haproxy binary'
         rules = [l for l in live_lines(render(coraza_skip_static=True))
                  if l.startswith('http-request normalize-uri ')
+                 or l.startswith('http-request del-header X-Forwarded-For ')
                  or ('waf_static' in l and 'send-spoe-group' not in l)]
         cls.port = _free_port()
         cls.tmp = tempfile.TemporaryDirectory()
@@ -171,7 +185,8 @@ class Behaviour(unittest.TestCase):
                      'defaults\n    mode http\n    timeout connect 2s\n'
                      '    timeout client 5s\n    timeout server 5s\n'
                      '    timeout http-request 3s\n'
-                     'frontend t\n    bind 127.0.0.1:%d\n    option http-buffer-request\n    %s\n'
+                     'frontend t\n    bind 127.0.0.1:%d\n    option http-buffer-request\n'
+                     '    acl from_trusted_proxy src 192.0.2.1\n    %s\n'
                      '    http-request return status 200 hdr x-waf skip if { var(txn.waf_static) -m found }\n'
                      '    http-request return status 200 hdr x-waf inspect\n'
                      % (cls.port, '\n    '.join(rules)))

@@ -95,6 +95,15 @@ frontend web
     http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url),add(txn.panel_meth) if panel_app_raw_host
 {%- endif %}
 
+{%- if coraza_spoe_backend and coraza_skip_static %}
+    # Static-file WAF skip: size of the request head AS RECEIVED, which is what
+    # filled the buffer. Measure before anything rewrites the URL or deletes a
+    # header.
+    http-request set-var(txn.waf_static_url_len) url,length
+    http-request set-var(txn.waf_static_meth_len) method,length
+    http-request set-var(txn.waf_static_head_len) req.hdrs,length,add(txn.waf_static_url_len),add(txn.waf_static_meth_len)
+{%- endif %}
+
     # --- URI normalisation (MUST be the first path-touching block here) ---
     # Every path-based control in this frontend (the ACME health-check bypass,
     # wp-login, xmlrpc, the wp-json/batch virtual patch, the wp-admin gate, the
@@ -1035,9 +1044,7 @@ frontend web
     #   * The last suffix is a static asset type, lower case (upper case only
     #     for camera-style image names).
     #   * No query string, or exactly ver=<safe characters>.
-    #   * Request target plus headers under 12 KB. Near the 16 KB buffer the
-    #     rules run before any body byte is in (seen on HTTP/2), so a request
-    #     with a body cannot be told from one without.
+    #   * Request head, as received, well below the buffer size.
     #
     # The edge cannot know whether the file exists. A request for a missing
     # one reaches the site's rewrite rules (WordPress: index.php) with headers
@@ -1046,8 +1053,6 @@ frontend web
     acl waf_static_path path -m reg '^/wp-(content|includes)/([A-Za-z0-9_@+~-]+/)*[A-Za-z0-9_@+~-]+([.][A-Za-z0-9_@+~-]+)*[.](css|js|map|png|jpg|jpeg|gif|webp|avif|svg|ico|woff|woff2|ttf|eot|mp4|webm|PNG|JPG|JPEG)$'
     acl waf_static_script path -i -m reg '[.](php[0-9]?|phtml|pht|phar|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml)[.]'
     acl waf_static_query query -m reg '^(ver=[A-Za-z0-9._-]{0,64})?$'
-    http-request set-var(txn.waf_static_url_len) url,length if waf_static_method waf_static_path
-    http-request set-var(txn.waf_static_head_len) req.hdrs,length,add(txn.waf_static_url_len) if { var(txn.waf_static_url_len) -m found }
     http-request set-var(txn.waf_static) bool(true) if waf_static_method waf_static_path !waf_static_script { var(txn.waf_static_head_len) -m int lt 12288 } !{ req.body_len gt 0 } !{ req.hdr_cnt(content-length) gt 0 } !{ req.hdr_cnt(transfer-encoding) gt 0 } !{ req.hdr_cnt(upgrade) gt 0 }
     http-request unset-var(txn.waf_static) if { query -m found } !waf_static_query
     http-request set-var(txn.waf_body) str(skip) if { var(txn.waf_static) -m found }

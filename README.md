@@ -544,7 +544,7 @@ tail -f /var/log/haproxy-manager-errors.log
 
 ### Skipping the WAF for static files
 
-With `HAPROXY_CORAZA_SKIP_STATIC=1` a request is not inspected only if all of this holds: GET or HEAD; no body and no `Upgrade`; request target plus headers under 12288 bytes; path under `/wp-content/` or `/wp-includes/` at the root (not in a subdirectory); only `A-Za-z0-9_@+~-`, single dots and slashes; no dot in a directory name; no script suffix (`.php.`, `.phar.`, ...) in the file name; last suffix one of `css js map png jpg jpeg gif webp avif svg ico woff woff2 ttf eot mp4 webm` (or `PNG JPG JPEG`); no query string, or `ver=` with `A-Za-z0-9._-` (at most 64). Such lines carry `wafb=skip` in the access log. IP blocks, rate limits and the WordPress gates still apply.
+With `HAPROXY_CORAZA_SKIP_STATIC=1` a request is not inspected only if all of this holds: GET or HEAD; no body and no `Upgrade`; request head well below the buffer size; path under `/wp-content/` or `/wp-includes/` at the root (not in a subdirectory); only `A-Za-z0-9_@+~-`, single dots and slashes; no dot in a directory name; no script suffix (`.php.`, `.phar.`, ...) in the file name; last suffix one of `css js map png jpg jpeg gif webp avif svg ico woff woff2 ttf eot mp4 webm` (or `PNG JPG JPEG`); no query string, or `ver=` with `A-Za-z0-9._-` (at most 64). Such lines carry `wafb=skip` in the access log. IP blocks, rate limits and the WordPress gates still apply.
 
 What is given up: no Coraza rule sees the headers, cookies or path of these requests. The edge cannot know whether the file exists, so a request for a missing one reaches the application (WordPress serves it through `index.php`) uninspected. Leave the option off where that is not acceptable.
 
