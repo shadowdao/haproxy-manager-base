@@ -95,13 +95,12 @@ frontend web
     http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url),add(txn.panel_meth) if panel_app_raw_host
 {%- endif %}
 
-{%- if coraza_spoe_backend and coraza_skip_static %}
-    # Static-file WAF skip: size of the request head AS RECEIVED, which is what
-    # filled the buffer. Measure before anything rewrites the URL or deletes a
-    # header.
-    http-request set-var(txn.waf_static_url_len) url,length
-    http-request set-var(txn.waf_static_meth_len) method,length
-    http-request set-var(txn.waf_static_head_len) req.hdrs,length,add(txn.waf_static_url_len),add(txn.waf_static_meth_len)
+{%- if coraza_spoe_backend %}
+    # WAF: size of the request head AS RECEIVED, which is what filled the
+    # buffer. Measure before anything rewrites the URL or deletes a header.
+    http-request set-var(txn.waf_url_len) url,length
+    http-request set-var(txn.waf_meth_len) method,length
+    http-request set-var(txn.waf_head_len) req.hdrs,length,add(txn.waf_url_len),add(txn.waf_meth_len)
 {%- endif %}
 
     # --- URI normalisation (MUST be the first path-touching block here) ---
@@ -1013,7 +1012,8 @@ frontend web
     http-request set-var(txn.waf_body_size) req.hdr_val(content-length) if { req.hdr_cnt(content-length) eq 1 }
     http-request set-var(txn.waf_body) str(complete) if { var(txn.waf_body_size) -m found } { req.body_len,sub(txn.waf_body_size) eq 0 }
     http-request set-var(txn.waf_body) str(partial) if { var(txn.waf_body_size) -m found } !{ req.body_len,sub(txn.waf_body_size) eq 0 }
-    http-request set-var(txn.waf_hdrs_len) req.hdrs,length if !{ var(txn.waf_body_size) -m found } { req.body_len gt 0 }
+    # The whole head shares the buffer with the body (txn.waf_head_len, above).
+    http-request set-var(txn.waf_hdrs_len) var(txn.waf_head_len) if !{ var(txn.waf_body_size) -m found } { req.body_len gt 0 }
     http-request set-var(txn.waf_body) str(complete) if { var(txn.waf_hdrs_len) -m found } { req.body_len,add(txn.waf_hdrs_len) lt 12288 }
     http-request set-var(txn.waf_body) str(partial) if !{ var(txn.waf_body_size) -m found } { req.body_len gt 0 } !{ var(txn.waf_body) -m found }
     # req.hdr_val() above is a signed 32-bit number: a Content-Length of
@@ -1021,6 +1021,20 @@ frontend web
     # rules that relax for a `complete` body applied to it. A length of more
     # than nine digits never fits a buffer: partial, whatever was counted.
     http-request set-var(txn.waf_body) str(partial) if { req.hdr_cnt(content-length) gt 0 } !{ req.fhdr(content-length) -m reg ^0*[0-9]{1,9}$ }
+    # A very large head leaves too little room to judge the body: stamp it
+    # partial.
+    acl waf_bodyless_method method GET HEAD OPTIONS
+    acl waf_large_head var(txn.waf_head_len) -m int ge 12288
+    http-request set-var(txn.waf_body) str(partial) if waf_large_head !waf_bodyless_method !{ var(txn.waf_body) -m found }
+{%- if coraza_deny_unseen_body %}
+    # HAPROXY_CORAZA_DENY_UNSEEN_BODY (opt-in): refuse such a request unless
+    # the whole body is in.
+    acl waf_body_complete var(txn.waf_body) -m str complete
+    acl waf_may_have_body req.hdr_cnt(content-length) gt 0
+    acl waf_may_have_body req.hdr_cnt(transfer-encoding) gt 0
+    http-request deny deny_status 431 hdr x-whp-edge-block "headers-too-large-to-inspect" if waf_large_head !waf_body_complete waf_may_have_body
+    http-request deny deny_status 431 hdr x-whp-edge-block "headers-too-large-to-inspect" if waf_large_head !waf_body_complete !waf_bodyless_method
+{%- endif %}
     http-request set-header X-WHP-WAF-Body %[var(txn.waf_body)] if { var(txn.waf_body) -m found }
 {%- if coraza_skip_static %}
 
@@ -1053,7 +1067,7 @@ frontend web
     acl waf_static_path path -m reg '^/wp-(content|includes)/([A-Za-z0-9_@+~-]+/)*[A-Za-z0-9_@+~-]+([.][A-Za-z0-9_@+~-]+)*[.](css|js|map|png|jpg|jpeg|gif|webp|avif|svg|ico|woff|woff2|ttf|eot|mp4|webm|PNG|JPG|JPEG)$'
     acl waf_static_script path -i -m reg '[.](php[0-9]?|phtml|pht|phar|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml)[.]'
     acl waf_static_query query -m reg '^(ver=[A-Za-z0-9._-]{0,64})?$'
-    http-request set-var(txn.waf_static) bool(true) if waf_static_method waf_static_path !waf_static_script { var(txn.waf_static_head_len) -m int lt 12288 } !{ req.body_len gt 0 } !{ req.hdr_cnt(content-length) gt 0 } !{ req.hdr_cnt(transfer-encoding) gt 0 } !{ req.hdr_cnt(upgrade) gt 0 }
+    http-request set-var(txn.waf_static) bool(true) if waf_static_method waf_static_path !waf_static_script { var(txn.waf_head_len) -m int lt 12288 } !{ req.body_len gt 0 } !{ req.hdr_cnt(content-length) gt 0 } !{ req.hdr_cnt(transfer-encoding) gt 0 } !{ req.hdr_cnt(upgrade) gt 0 }
     http-request unset-var(txn.waf_static) if { query -m found } !waf_static_query
     http-request set-var(txn.waf_body) str(skip) if { var(txn.waf_static) -m found }
 {%- endif %}

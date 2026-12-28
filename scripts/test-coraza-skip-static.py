@@ -65,7 +65,7 @@ class Template(unittest.TestCase):
     def test_head_is_measured_as_received(self):
         lines = live_lines(render(coraza_skip_static=True))
         measured = next(i for i, l in enumerate(lines)
-                        if 'set-var(txn.waf_static_head_len)' in l)
+                        if 'set-var(txn.waf_head_len)' in l)
         for needle in ('http-request normalize-uri', 'http-request del-header',
                        'http-request set-path'):
             self.assertLess(measured, next(i for i, l in enumerate(lines)
@@ -176,6 +176,9 @@ class Behaviour(unittest.TestCase):
         rules = [l for l in live_lines(render(coraza_skip_static=True))
                  if l.startswith('http-request normalize-uri ')
                  or l.startswith('http-request del-header X-Forwarded-For ')
+                 or l.startswith(('http-request set-var(txn.waf_url_len)',
+                                  'http-request set-var(txn.waf_meth_len)',
+                                  'http-request set-var(txn.waf_head_len)'))
                  or ('waf_static' in l and 'send-spoe-group' not in l)]
         cls.port = _free_port()
         cls.tmp = tempfile.TemporaryDirectory()

@@ -98,7 +98,7 @@ class ListenerWithCoraza(unittest.TestCase):
         size = index_of(self.lines, r'^http-request set-var\(txn\.waf_body_size\) req\.hdr_val\(content-length\) if \{ req\.hdr_cnt\(content-length\) eq 1 \}$')
         complete = index_of(self.lines, r'^http-request set-var\(txn\.waf_body\) str\(complete\) if \{ var\(txn\.waf_body_size\) -m found \} \{ req\.body_len,sub\(txn\.waf_body_size\) eq 0 \}$')
         partial = index_of(self.lines, r'^http-request set-var\(txn\.waf_body\) str\(partial\) if \{ var\(txn\.waf_body_size\) -m found \} !\{ req\.body_len,sub\(txn\.waf_body_size\) eq 0 \}$')
-        hdrs_len = index_of(self.lines, r'^http-request set-var\(txn\.waf_hdrs_len\) req\.hdrs,length if !\{ var\(txn\.waf_body_size\) -m found \} \{ req\.body_len gt 0 \}$')
+        hdrs_len = index_of(self.lines, r'^http-request set-var\(txn\.waf_hdrs_len\) var\(txn\.waf_head_len\) if !\{ var\(txn\.waf_body_size\) -m found \} \{ req\.body_len gt 0 \}$')
         nocl_complete = index_of(self.lines, r'^http-request set-var\(txn\.waf_body\) str\(complete\) if \{ var\(txn\.waf_hdrs_len\) -m found \} \{ req\.body_len,add\(txn\.waf_hdrs_len\) lt (\d+) \}$')
         nocl_partial = index_of(self.lines, r'^http-request set-var\(txn\.waf_body\) str\(partial\) if !\{ var\(txn\.waf_body_size\) -m found \} \{ req\.body_len gt 0 \} !\{ var\(txn\.waf_body\) -m found \}$')
         stamp = index_of(self.lines, r'^http-request set-header X-WHP-WAF-Body %\[var\(txn\.waf_body\)\] if \{ var\(txn\.waf_body\) -m found \}$')
@@ -139,6 +139,9 @@ class ListenerWithCoraza(unittest.TestCase):
         header = active_lines(render('hap_header.tpl', coraza=True))
         bufsize = int([l for l in header if l.startswith('tune.bufsize')][0].split()[1])
         self.assertLessEqual(total_lt, (bufsize - 1024) * 0.85)
+        # "headers" includes the request target, which shares the buffer.
+        self.assertIn('http-request set-var(txn.waf_head_len) '
+                      'req.hdrs,length,add(txn.waf_url_len),add(txn.waf_meth_len)', self.lines)
 
     def test_stamp_never_derived_from_req_body_size(self):
         """req.body_size is "buffered + htx->extra" and HAProxy 3.0's H3 mux
