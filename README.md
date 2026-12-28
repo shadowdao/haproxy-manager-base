@@ -524,6 +524,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_PAGE_TITLE` | Title for the default page | Site Not Configured |
 | `HAPROXY_DEFAULT_MAIN_MESSAGE` | Main message on the default page | This domain has not been configured yet. Please contact your system administrator to set up this website. |
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
+| `HAPROXY_CORAZA_SKIP_STATIC` | `1`/`true`/`yes`/`on`: requests for plain static files are not sent to the Coraza WAF. Only with `HAPROXY_CORAZA_SPOE_BACKEND`. See "Skipping the WAF for static files" below | off |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
 | `HAPROXY_HTTP3` | `off` (or `0`/`false`/`no`) removes the HTTP/3 (QUIC, UDP/443) listener and sends `alt-svc: clear`, so browsers drop the cached h3 advertisement. Applied when the container is (re)created | on |
 | `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
@@ -540,6 +541,12 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPCTL_LOCK_WAIT` | Seconds `manage-blocked-ips.sh` block/unblock/clear wait for an in-flight reload (`HAPROXY_RELOAD_LOCK`) before writing the map file without it (the runtime command is sent after the lock is released) | 30 |
 | `HAPROXY_SOCKET` | CLI socket read by `show-edge-ip-rates.sh` only (kept from before; falls back to `HAPROXY_MASTER_SOCKET`) | `/tmp/haproxy-cli` |
 | `HAPROXY_BRIDGE_GATEWAY` | Comma list of single IPv4 addresses exempted from the five GLOBAL limits only (never the WordPress gates). No auto-detection | none |
+
+### Skipping the WAF for static files
+
+With `HAPROXY_CORAZA_SKIP_STATIC=1` a request is not inspected only if all of this holds: GET or HEAD; no body and no `Upgrade`; request head well below the buffer size; path under `/wp-content/` or `/wp-includes/` at the root (not in a subdirectory); only `A-Za-z0-9_@+~-`, single dots and slashes; no dot in a directory name; no script suffix (`.php.`, `.phar.`, ...) in the file name; last suffix one of `css js map png jpg jpeg gif webp avif svg ico woff woff2 ttf eot mp4 webm` (or `PNG JPG JPEG`); no query string, or `ver=` with `A-Za-z0-9._-` (at most 64). Such lines carry `wafb=skip` in the access log. IP blocks, rate limits and the WordPress gates still apply.
+
+What is given up: no Coraza rule sees the headers, cookies or path of these requests. The edge cannot know whether the file exists, so a request for a missing one reaches the application (WordPress serves it through `index.php`) uninspected. Leave the option off where that is not acceptable.
 
 ## Non-WHP deployments (standalone edges)
 

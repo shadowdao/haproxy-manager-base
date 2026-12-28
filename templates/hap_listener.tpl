@@ -70,7 +70,8 @@ frontend web
     #        bytes and the termination state that distinguishes a rate-limit
     #        deny (PR--) from a tarpit (PT--) from a normal close.
     #   wafb=/wafe= WAF body coverage: wafb is complete|partial|- (did Coraza
-    #        get the whole request body, see the Coraza block below);
+    #        get the whole request body, see the Coraza block below), or skip
+    #        (static file, not sent to Coraza: HAPROXY_CORAZA_SKIP_STATIC);
     #        wafe is var(txn.coraza.error), set when the SPOE call failed or
     #        timed out and the request went through UNINSPECTED (fail-open).
     #        Both are "-" when the WAF is off or the request had no body.
@@ -92,6 +93,15 @@ frontend web
     http-request set-var(txn.panel_url) url,length if panel_app_raw_host
     http-request set-var(txn.panel_meth) method,length if panel_app_raw_host
     http-request set-var(txn.panel_head) req.hdrs,length,add(txn.panel_url),add(txn.panel_meth) if panel_app_raw_host
+{%- endif %}
+
+{%- if coraza_spoe_backend and coraza_skip_static %}
+    # Static-file WAF skip: size of the request head AS RECEIVED, which is what
+    # filled the buffer. Measure before anything rewrites the URL or deletes a
+    # header.
+    http-request set-var(txn.waf_static_url_len) url,length
+    http-request set-var(txn.waf_static_meth_len) method,length
+    http-request set-var(txn.waf_static_head_len) req.hdrs,length,add(txn.waf_static_url_len),add(txn.waf_static_meth_len)
 {%- endif %}
 
     # --- URI normalisation (MUST be the first path-touching block here) ---
@@ -1012,8 +1022,43 @@ frontend web
     # than nine digits never fits a buffer: partial, whatever was counted.
     http-request set-var(txn.waf_body) str(partial) if { req.hdr_cnt(content-length) gt 0 } !{ req.fhdr(content-length) -m reg ^0*[0-9]{1,9}$ }
     http-request set-header X-WHP-WAF-Body %[var(txn.waf_body)] if { var(txn.waf_body) -m found }
+{%- if coraza_skip_static %}
 
-    http-request send-spoe-group coraza coraza-req
+    # --- Skip inspection of plain static files (opt-in) --------------------
+    # HAPROXY_CORAZA_SKIP_STATIC. A request that meets EVERY condition here is
+    # not sent to Coraza; `wafb=skip` marks it in the access log. Everything
+    # above (IP blocks, rate limits, WordPress gates, denies) still applies.
+    #
+    # The list is positive: anything it does not describe is inspected.
+    #   * GET / HEAD, no body (nothing buffered, no Content-Length, no
+    #     Transfer-Encoding) and no Upgrade.
+    #   * Path under /wp-content/ or /wp-includes/ at the ROOT only (WordPress
+    #     in a subdirectory is inspected). The path was normalised at the top
+    #     of this frontend and is what the backend receives.
+    #   * Only letters, digits and _ @ + ~ - between single dots and slashes:
+    #     no percent-escape, ";", backslash, control or non-ASCII byte, "..",
+    #     "//", leading or trailing dot.
+    #   * No dot in any directory name, so /wp-content/x.php/y.css (PATH_INFO,
+    #     which runs x.php) is inspected. No script suffix inside the file name
+    #     either: Apache's AddHandler runs x.php.css as PHP.
+    #   * The last suffix is a static asset type, lower case (upper case only
+    #     for camera-style image names).
+    #   * No query string, or exactly ver=<safe characters>.
+    #   * Request head, as received, well below the buffer size.
+    #
+    # The edge cannot know whether the file exists. A request for a missing
+    # one reaches the site's rewrite rules (WordPress: index.php) with headers
+    # and cookies that Coraza has not seen.
+    acl waf_static_method method GET HEAD
+    acl waf_static_path path -m reg '^/wp-(content|includes)/([A-Za-z0-9_@+~-]+/)*[A-Za-z0-9_@+~-]+([.][A-Za-z0-9_@+~-]+)*[.](css|js|map|png|jpg|jpeg|gif|webp|avif|svg|ico|woff|woff2|ttf|eot|mp4|webm|PNG|JPG|JPEG)$'
+    acl waf_static_script path -i -m reg '[.](php[0-9]?|phtml|pht|phar|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml)[.]'
+    acl waf_static_query query -m reg '^(ver=[A-Za-z0-9._-]{0,64})?$'
+    http-request set-var(txn.waf_static) bool(true) if waf_static_method waf_static_path !waf_static_script { var(txn.waf_static_head_len) -m int lt 12288 } !{ req.body_len gt 0 } !{ req.hdr_cnt(content-length) gt 0 } !{ req.hdr_cnt(transfer-encoding) gt 0 } !{ req.hdr_cnt(upgrade) gt 0 }
+    http-request unset-var(txn.waf_static) if { query -m found } !waf_static_query
+    http-request set-var(txn.waf_body) str(skip) if { var(txn.waf_static) -m found }
+{%- endif %}
+
+    http-request send-spoe-group coraza coraza-req{% if coraza_skip_static %} if !{ var(txn.waf_static) -m found }{% endif %}
     http-request del-header X-WHP-WAF-Body
 
     # Enforce Coraza's verdict. The SPOA sets var(txn.coraza.action) to

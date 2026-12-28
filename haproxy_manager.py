@@ -4253,6 +4253,11 @@ def build_config(cursor, leave_out=frozenset()):
     # image) -> the generated haproxy.cfg is byte-identical to today's.
     coraza_spoe_backend = os.environ.get('HAPROXY_CORAZA_SPOE_BACKEND')
 
+    # Opt-in: do not send plain static files to Coraza (the exact conditions
+    # are in hap_listener.tpl). Off = the config is unchanged.
+    skip_static_raw = os.environ.get('HAPROXY_CORAZA_SKIP_STATIC', '').strip().lower()
+    coraza_skip_static = skip_static_raw in ('1', 'true', 'yes', 'on')
+
     # Optional site-suspension routing. When HAPROXY_SUSPENSION_ENABLED is
     # set (any truthy value), the frontend gets an ACL that rewrites the
     # path to /suspended and routes through default-backend for any host
@@ -4480,6 +4485,7 @@ def build_config(cursor, leave_out=frozenset()):
     listener_block = template_env.get_template('hap_listener.tpl').render(
         crt_path = SSL_CERTS_DIR,
         coraza_spoe_backend = coraza_spoe_backend,
+        coraza_skip_static = coraza_skip_static,
         suspension_enabled = suspension_enabled,
         default_splash = default_splash,
         http3_disabled = http3_disabled,
