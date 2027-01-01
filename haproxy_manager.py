@@ -1,12 +1,13 @@
 import sqlite3
 import os
-from flask import Flask, request, jsonify, render_template, send_file
+from flask import Flask, abort, request, jsonify, render_template, send_file
 from pathlib import Path
 import subprocess
 import jinja2
 import socket
 import psutil
 import functools
+import hashlib
 import hmac
 import logging
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import re
+import secrets
 import fcntl
 import contextlib
 
@@ -149,6 +151,11 @@ ROUTED_HOSTS_PATH = '/etc/haproxy/routed_hosts.list'
 ROUTED_HOSTS_BACKUP_PATH = '/etc/haproxy/routed_hosts.list.backup'
 ROUTED_WILDCARDS_PATH = '/etc/haproxy/routed_wildcards.list'
 ROUTED_WILDCARDS_BACKUP_PATH = '/etc/haproxy/routed_wildcards.list.backup'
+# WAF learn sessions (HAPROXY_WAF_LEARN, see waf_learn_enabled()). Not in
+# _config_backup_pairs(): a configuration rollback must not bring back a
+# session that has ended.
+WAF_LEARN_MAP_PATH = '/etc/haproxy/waf_learn.map'
+WAF_LEARN_SESSIONS_PATH = '/etc/haproxy/waf_learn_sessions.json'
 HAPROXY_SOCKET_PATH = '/var/run/haproxy.sock'
 # HAProxy loads this path as a DIRECTORY (`bind ... ssl crt /etc/haproxy/certs`),
 # which means it tries to load EVERY file it finds in here. Nothing but final,
@@ -1539,7 +1546,7 @@ def health_check():
 # quarantine + `certbot delete` would act on the larger bundles).
 EDGE_CAPABILITIES = ['bundle_renewed_flag', 'san_overlap_retirement',
                      'unreachable_names', 'retired_lineage_tree',
-                     'panel-app-route', 'config-status']
+                     'panel-app-route', 'config-status', 'waf-learn']
 
 
 def _image_version():
@@ -4888,7 +4895,7 @@ def _config_backup_pairs():
     )
 
 
-def write_config_atomically(path, content, staging_dir=None, validate=None):
+def write_config_atomically(path, content, staging_dir=None, validate=None, mode=None):
     """Write content to path via temp file + rename.
 
     A half-written haproxy.cfg (disk full, container killed mid-write) is just
@@ -4914,14 +4921,18 @@ def write_config_atomically(path, content, staging_dir=None, validate=None):
         with the temp file removed and `path` still holding its previous
         contents. This is the only ordering that lets us validate the
         replacement without having destroyed the original first.
+
+    mode: permissions of the published file. Default: those of the file it
+        replaces, else 0644.
     """
     directory = staging_dir or os.path.dirname(path) or '.'
     # Preserve the mode of the file we are replacing; mkstemp defaults to 0600
     # and HAProxy config files are conventionally 0644.
-    try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-    except OSError:
-        mode = 0o644
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            mode = 0o644
     fd, tmp_path = tempfile.mkstemp(
         dir=directory, prefix=os.path.basename(path) + '.', suffix='.tmp'
     )
@@ -5516,6 +5527,402 @@ def remove_ip_from_runtime_map(ip_address, verify=True, stop_on_timeout=False):
         logger.error(f"Error removing IP {ip_address} from runtime map: {e}")
         return False
 
+# ---------------------------------------------------------------------------
+# WAF learn sessions (HAPROXY_WAF_LEARN, off by default)
+#
+# For at most one hour, one enrolled browser on one hostname is not stopped by
+# the WAF's anomaly score. HAProxy decides that by itself (hap_listener.tpl):
+# it looks up "<host>|<address>|<sha256 of the cookie>" in waf_learn.map and
+# compares the expiry in the value with its own clock, so a session ends on
+# time with this process stopped. This part only adds and removes map entries
+# and keeps the session list.
+#
+# The link token and the cookie are never stored or logged, only their hashes.
+# The cookie hash is part of the map key, and a HaproxyCliError message quotes
+# the command: never log or return one from here (_waf_learn_cli).
+# ---------------------------------------------------------------------------
+WAF_LEARN_MAX_SECONDS = 3600
+WAF_LEARN_LINK_SECONDS = 600
+# How long an ended session stays listed.
+WAF_LEARN_KEEP_ENDED = 86400
+WAF_LEARN_RELOAD_WAIT = 10
+# Forwarding headers an untrusted peer may have sent (hap_listener.tpl).
+WAF_LEARN_CDN_HEADERS = ('CF-Connecting-IP', 'X-Forwarded-For', 'X-Real-IP',
+                         'Forwarded', 'Via', 'CDN-Loop', 'True-Client-IP')
+_WAF_LEARN_ID_RE = re.compile(r'wl_[a-z2-7]{26}')
+_WAF_LEARN_HASH_RE = re.compile(r'[0-9a-f]{64}')
+_WAF_LEARN_TOKEN_RE = re.compile(r'[A-Za-z0-9_-]{43}')
+_WAF_LEARN_LABEL = r'[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?'
+_WAF_LEARN_HOST_RE = re.compile(rf'(?=.{{1,253}}\Z)(?:{_WAF_LEARN_LABEL}\.)+(?=[a-z]){_WAF_LEARN_LABEL}')
+_WAF_LEARN_ROW_RE = re.compile(r'([^|\s]+)\|([0-9a-f.:]+)\|[0-9a-f]{64} ([0-9]{1,10}):(wl_[a-z2-7]{26})')
+
+
+class WafLearnError(ConfigError):
+    """The change could not be completed; nothing passes that did not before."""
+    status = 503
+
+
+def waf_learn_enabled():
+    raw = os.environ.get('HAPROXY_WAF_LEARN', '').strip().lower()
+    return raw in ('1', 'true', 'yes', 'on') and bool(os.environ.get('HAPROXY_CORAZA_SPOE_BACKEND'))
+
+
+def waf_learn_host(value):
+    """Lower case, without port and trailing dot; None if it is not a hostname."""
+    if not isinstance(value, str):
+        return None
+    host = re.sub(r':[0-9]{1,5}\Z', '', value.lower()).removesuffix('.')
+    return host if _WAF_LEARN_HOST_RE.fullmatch(host) else None
+
+
+def waf_learn_address(value):
+    """The address as HAProxy writes it in the map key: an IPv4 address (an
+    IPv4-mapped one too), or the /64 of an IPv6 address. None if invalid."""
+    if not isinstance(value, str) or '%' in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if address.version == 6:
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return socket.inet_ntop(socket.AF_INET6, address.packed[:8] + bytes(8))
+    return str(address)
+
+
+def _waf_learn_sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _waf_learn_valid(s, now):
+    try:
+        return bool(
+            _WAF_LEARN_ID_RE.fullmatch(s['id']) and _WAF_LEARN_HASH_RE.fullmatch(s['link_hash'])
+            and waf_learn_host(s['host']) == s['host']
+            and all(type(s[k]) is int for k in ('created', 'link_expires', 'expires'))
+            and s['expires'] <= now + WAF_LEARN_MAX_SECONDS
+            and (s['state'] == 'pending'
+                 or s['state'] == 'enrolled' and waf_learn_address(s['address']) == s['address']
+                 or s['state'] == 'ended' and isinstance(s['end_reason'], str)))
+    except (TypeError, KeyError):
+        return False
+
+
+def _waf_learn_load(now):
+    """{id: session}, each in its state at `now`. An unusable file is no sessions."""
+    try:
+        with open(WAF_LEARN_SESSIONS_PATH) as fh:
+            stored = json.load(fh)['sessions']
+        sessions = {s['id']: s for s in stored if _waf_learn_valid(s, now)}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as e:
+        logger.error("WAF learn: %s is unusable (%s), no sessions",
+                     WAF_LEARN_SESSIONS_PATH, type(e).__name__)
+        return {}
+    for s in sessions.values():
+        if s['state'] != 'ended':
+            if s['expires'] <= now:
+                s.update(state='ended', end_reason='expired')
+            elif s['state'] == 'pending' and s['link_expires'] <= now:
+                s.update(state='ended', end_reason='link_expired')
+    return sessions
+
+
+def _waf_learn_save(sessions, now):
+    keep = [s for s in sessions.values()
+            if s['state'] != 'ended' or s['expires'] > now - WAF_LEARN_KEEP_ENDED]
+    write_config_atomically(WAF_LEARN_SESSIONS_PATH,
+                            json.dumps({'version': 1, 'sessions': keep}, indent=1) + '\n', mode=0o600)
+
+
+def _waf_learn_rows(now):
+    """The usable lines of the map file."""
+    try:
+        with open(WAF_LEARN_MAP_PATH, errors='replace') as fh:
+            lines = fh.read().split('\n')
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in dict.fromkeys(lines):
+        match = _WAF_LEARN_ROW_RE.fullmatch(line)
+        if match and 0 < int(match.group(3)) - now <= WAF_LEARN_MAX_SECONDS:
+            rows.append(line)
+    return rows
+
+
+def _waf_learn_write_map(rows):
+    """Replace the map file. Under the reload lock, so that no worker that has
+    already read the old file can become the running one afterwards."""
+    try:
+        with _reload_lock(WAF_LEARN_RELOAD_WAIT):
+            write_config_atomically(WAF_LEARN_MAP_PATH, ''.join(r + '\n' for r in rows), mode=0o600)
+    except TimeoutError:
+        raise WafLearnError('a reload of HAProxy is still running, try again') from None
+
+
+def _waf_learn_cli(command, **kw):
+    """haproxy_cli() whose errors do not carry the command (see above)."""
+    try:
+        return haproxy_cli(f'{command[0]} map {WAF_LEARN_MAP_PATH} {" ".join(command[1:])}'.rstrip(),
+                           worker=True, **kw)
+    except HaproxyCliError as e:
+        error = WafLearnError('HAProxy did not confirm the change')
+        error.responses = e.responses
+    raise error
+
+
+def _waf_learn_runtime():
+    """[(key, value)] in the running HAProxy. None: its configuration has no
+    such map, so there are no learn rules in it either."""
+    try:
+        out = _waf_learn_cli(['show'])
+    except WafLearnError as e:
+        if '' in e.responses:       # an empty map, see runtime_map_keys()
+            return []
+        if any(r.startswith('Unknown map identifier') for r in e.responses):
+            return None
+        raise
+    return [tuple(parts[1:3]) for parts in map(str.split, out.splitlines())
+            if len(parts) == 3 and parts[0].startswith('0x')]
+
+
+def _waf_learn_runtime_remove(session_id):
+    """Remove the session from the running HAProxy; raises unless it is gone."""
+    def keys():
+        return [k for k, v in _waf_learn_runtime() or [] if v.endswith(':' + session_id)]
+    # One `del map` per listed entry: see remove_ip_from_runtime_map().
+    for key in keys()[:MAP_DUPLICATE_LIMIT]:
+        try:
+            _waf_learn_cli(['del', key], expect_empty=True)
+        except WafLearnError as e:
+            if not any(r.startswith('Key not found') for r in e.responses):
+                raise
+    if keys():
+        raise WafLearnError('HAProxy did not confirm the change')
+
+
+def waf_learn_create(data):
+    """Store a session from the API's fields; ValueError, or ConfigError."""
+    now = int(time.time())
+    if not isinstance(data, dict) or set(data) != {'id', 'host', 'link_hash', 'link_expires', 'expires'}:
+        raise ValueError('expected exactly id, host, link_hash, link_expires, expires')
+    host = waf_learn_host(data['host'])
+    if not (isinstance(data['id'], str) and _WAF_LEARN_ID_RE.fullmatch(data['id'])):
+        raise ValueError('bad id')
+    if host is None:
+        raise ValueError('bad host')
+    if not (isinstance(data['link_hash'], str) and _WAF_LEARN_HASH_RE.fullmatch(data['link_hash'])):
+        raise ValueError('bad link_hash')
+    if type(data['expires']) is not int or not now < data['expires'] <= now + WAF_LEARN_MAX_SECONDS:
+        raise ValueError(f'expires must be a time within {WAF_LEARN_MAX_SECONDS} seconds from now')
+    if (type(data['link_expires']) is not int or data['link_expires'] > data['expires']
+            or not now < data['link_expires'] <= now + WAF_LEARN_LINK_SECONDS):
+        raise ValueError(f'link_expires must be a time within {WAF_LEARN_LINK_SECONDS} seconds '
+                         'from now, and not after expires')
+    session = {'id': data['id'], 'host': host, 'link_hash': data['link_hash'], 'state': 'pending',
+               'created': now, 'link_expires': data['link_expires'], 'expires': data['expires']}
+    with config_lock():
+        sessions = _waf_learn_load(now)
+        if session['id'] in sessions:
+            raise FileExistsError('this id exists already')
+        if any(s['host'] == host and s['state'] != 'ended' for s in sessions.values()):
+            raise FileExistsError('this host has a live session')
+        sessions[session['id']] = session
+        _waf_learn_save(sessions, now)
+    logger.info("WAF learn: session %s created for %s", session['id'], host)
+    return session
+
+
+def waf_learn_enrol(host, token, address, cdn_headers):
+    """Use the link: (cookie, expires), or None if it is not valid here and now.
+
+    With cdn_headers (the browser came through a CDN this edge does not trust,
+    so `address` is the CDN's) the session is ended instead. ConfigError: it
+    could not be done, and the link can be used again.
+    """
+    host = waf_learn_host(host)
+    if not waf_learn_enabled() or host is None or not (
+            isinstance(token, str) and _WAF_LEARN_TOKEN_RE.fullmatch(token)):
+        return None
+    digest = _waf_learn_sha(token)
+
+    def find(sessions):
+        return next((s for s in sessions.values() if s['state'] == 'pending' and s['host'] == host
+                     and hmac.compare_digest(s['link_hash'], digest)), None)
+
+    # Anyone can call this: without a valid token, take no lock.
+    if find(_waf_learn_load(int(time.time()))) is None:
+        return None
+    with config_lock():
+        now = int(time.time())
+        sessions = _waf_learn_load(now)
+        session = find(sessions)
+        if session is None:
+            return None
+        if cdn_headers:
+            session.update(state='ended', end_reason='cdn',
+                           cdn_headers=[h for h in WAF_LEARN_CDN_HEADERS if h in cdn_headers])
+            _waf_learn_save(sessions, now)
+            logger.info("WAF learn: session %s ended, %s is behind a CDN this edge does not trust",
+                        session['id'], host)
+            return None
+        address = waf_learn_address(address)
+        if address is None:
+            return None
+        cookie = secrets.token_urlsafe(32)
+        key = f'{host}|{address}|{_waf_learn_sha(cookie)}'
+        value = f"{session['expires']}:{session['id']}"
+        try:
+            rows = _waf_learn_rows(now)
+            _waf_learn_write_map(rows + [f'{key} {value}'])
+        except OSError:
+            raise WafLearnError('the session could not be stored') from None
+        try:
+            _waf_learn_cli(['add', key, value], expect_empty=True)
+            if (key, value) not in (_waf_learn_runtime() or []):
+                raise WafLearnError('HAProxy did not confirm the change')
+            session.update(state='enrolled', enrolled_at=now, address=address)
+            _waf_learn_save(sessions, now)
+        except (ConfigError, OSError) as e:
+            why = type(e).__name__
+            # Nobody has the cookie, so what cannot be undone lets nobody pass.
+            for undo in (lambda: _waf_learn_write_map(rows),
+                         lambda: _waf_learn_runtime_remove(session['id'])):
+                try:
+                    undo()
+                except (ConfigError, OSError):
+                    logger.warning("WAF learn: an unused entry of session %s is left until it "
+                                   "expires", session['id'])
+            logger.error("WAF learn: session %s could not be enrolled (%s)", session['id'], why)
+            error = e if isinstance(e, ConfigError) else WafLearnError('the session could not be stored')
+        else:
+            logger.info("WAF learn: session %s enrolled for %s from %s", session['id'], host, address)
+            return cookie, session['expires']
+    raise error
+
+
+def waf_learn_end(session_id, reason):
+    """End a session. True only once the running HAProxy has no entry for it."""
+    if not _WAF_LEARN_ID_RE.fullmatch(session_id):
+        return True
+    with config_lock():
+        now = int(time.time())
+        sessions = _waf_learn_load(now)
+        session = sessions.get(session_id, {})
+        done = True
+        try:
+            # An unused link is dead from here on, whatever HAProxy answers.
+            if session.get('state') == 'pending':
+                session.update(state='ended', end_reason=reason)
+                _waf_learn_save(sessions, now)
+            rows = _waf_learn_rows(now)
+            keep = [r for r in rows if not r.endswith(':' + session_id)]
+            if keep != rows:
+                _waf_learn_write_map(keep)
+        except (ConfigError, OSError) as e:
+            logger.error("WAF learn: session %s is still on disk (%s)", session_id, type(e).__name__)
+            done = False
+        try:
+            _waf_learn_runtime_remove(session_id)
+            if done and session.get('state') == 'enrolled':
+                session.update(state='ended', end_reason=reason)
+                _waf_learn_save(sessions, now)
+        except (ConfigError, OSError) as e:
+            logger.error("WAF learn: session %s could not be ended (%s)", session_id, type(e).__name__)
+            done = False
+    if done:
+        logger.info("WAF learn: session %s ended (%s)", session_id, session.get('end_reason', 'not known'))
+    return done
+
+
+def waf_learn_startup():
+    """Before HAProxy starts: keep only the map lines of live sessions."""
+    if not waf_learn_enabled():
+        return
+    try:
+        with config_lock(required=False):
+            now = int(time.time())
+            sessions = _waf_learn_load(now)
+            live = {(s['host'], s['address'], str(s['expires']), s['id'])
+                    for s in sessions.values() if s['state'] == 'enrolled'}
+            _waf_learn_write_map([r for r in _waf_learn_rows(now)
+                                  if _WAF_LEARN_ROW_RE.fullmatch(r).groups() in live])
+            _waf_learn_save(sessions, now)
+    except (ConfigError, OSError) as e:
+        # HAProxy still checks every expiry itself.
+        logger.error("WAF learn: could not clean up the sessions (%s)", type(e).__name__)
+
+
+def _waf_learn_api(f):
+    """404 when off (like an image without it), else the API key as usual."""
+    authenticated = require_api_key(f)
+
+    @functools.wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not waf_learn_enabled():
+            abort(404)
+        try:
+            return authenticated(*args, **kwargs)
+        except ConfigError as e:
+            return jsonify({'status': 'error', 'message': str(e)}), e.status
+        except OSError as e:
+            logger.error("WAF learn: %s: %s", f.__name__, type(e).__name__)
+            return jsonify({'status': 'error', 'message': 'the sessions could not be stored'}), 500
+    return decorated_function
+
+
+def _waf_learn_public(session):
+    return {k: v for k, v in session.items() if k != 'link_hash'}
+
+
+@app.route('/api/waf-learn/status', methods=['GET'])
+@_waf_learn_api
+def waf_learn_status():
+    try:
+        rendered = _waf_learn_runtime() is not None
+    except WafLearnError:
+        rendered = False
+    return jsonify({'enabled': True, 'rendered': rendered, 'now': int(time.time()),
+                    'max_seconds': WAF_LEARN_MAX_SECONDS})
+
+
+@app.route('/api/waf-learn/sessions', methods=['GET'])
+@_waf_learn_api
+def waf_learn_sessions():
+    return jsonify([_waf_learn_public(s) for s in _waf_learn_load(int(time.time())).values()])
+
+
+@app.route('/api/waf-learn/sessions', methods=['POST'])
+@_waf_learn_api
+def waf_learn_sessions_create():
+    try:
+        return jsonify(_waf_learn_public(waf_learn_create(request.get_json(silent=True)))), 201
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+    except FileExistsError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 409
+
+
+@app.route('/api/waf-learn/sessions/<session_id>', methods=['GET'])
+@_waf_learn_api
+def waf_learn_session(session_id):
+    session = _waf_learn_load(int(time.time())).get(session_id)
+    if session is None:
+        return jsonify({'status': 'error', 'message': 'unknown session'}), 404
+    return jsonify(_waf_learn_public(session))
+
+
+@app.route('/api/waf-learn/sessions/<session_id>', methods=['DELETE'])
+@_waf_learn_api
+def waf_learn_session_delete(session_id):
+    if waf_learn_end(session_id, 'deleted'):
+        return jsonify({'ended': True})
+    return jsonify({'status': 'error', 'message': 'HAProxy did not confirm that the session has '
+                                                  'ended, try again'}), 503
+
+
 def start_haproxy():
     if not is_process_running('haproxy'):
         try:
@@ -5597,6 +6004,7 @@ def do_initial_setup():
         logger.warning(f"certbot lock(s) actively held at startup: {_stale['held']}")
     certbot_register()
     generate_self_signed_cert(SSL_CERTS_DIR)
+    waf_learn_startup()
 
     # Always regenerate config before starting HAProxy to ensure compatibility
     try:

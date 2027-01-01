@@ -176,6 +176,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-http3-toggle.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-coraza-skip-static.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-large-head.py \
+ && python3 /haproxy/scripts/test-waf-learn-api.py \
  && python3 /haproxy/scripts/test-custom-templates.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-unbuilt-backends.py \
  && python3 /haproxy/scripts/test-api-input-validation.py \

@@ -526,6 +526,7 @@ tail -f /var/log/haproxy-manager-errors.log
 | `HAPROXY_DEFAULT_SECONDARY_MESSAGE` | Secondary message on the default page | If you believe this is an error, please check the domain name and try again. |
 | `HAPROXY_CORAZA_SKIP_STATIC` | `1`/`true`/`yes`/`on`: requests for plain static files are not sent to the Coraza WAF. Only with `HAPROXY_CORAZA_SPOE_BACKEND`. See "Skipping the WAF for static files" below | off |
 | `HAPROXY_CORAZA_DENY_UNSEEN_BODY` | `1`/`true`/`yes`/`on`, with the Coraza WAF: answer 431 to a request whose headers are too large for its body to be inspected. Only the first buffer of any body is inspected | off |
+| `HAPROXY_WAF_LEARN` | `1`/`true`/`yes`/`on`, with the Coraza WAF: learn sessions. See "WAF learn sessions" below | off |
 | `HAPROXY_DEFAULT_SPLASH` | `off` (or `0`/`false`/`no`) disables the default splash for unrouted hosts and restores the default-backend page below | on |
 | `HAPROXY_HTTP3` | `off` (or `0`/`false`/`no`) removes the HTTP/3 (QUIC, UDP/443) listener and sends `alt-svc: clear`, so browsers drop the cached h3 advertisement. Applied when the container is (re)created | on |
 | `HAPROXY_LOCAL_LOOPBACK_ONLY` | `1`/`true`/`yes`/`on` narrows the `is_local` exemption (every global rate limit / tarpit and every WordPress gate) to the container's own loopback (`127.0.0.0/8`, `::1`). Unset keeps the legacy scope: loopback (`127.0.0.0/8`, plus `::1` since 2026.12.1) + `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. **WHP sets it** (its edge shares a Docker bridge with tenant containers). See "Non-WHP deployments" below | off (legacy scope) |
@@ -548,6 +549,26 @@ tail -f /var/log/haproxy-manager-errors.log
 With `HAPROXY_CORAZA_SKIP_STATIC=1` a request is not inspected only if all of this holds: GET or HEAD; no body and no `Upgrade`; request head well below the buffer size; path under `/wp-content/` or `/wp-includes/` at the root (not in a subdirectory); only `A-Za-z0-9_@+~-`, single dots and slashes; no dot in a directory name; no script suffix (`.php.`, `.phar.`, ...) in the file name; last suffix one of `css js map png jpg jpeg gif webp avif svg ico woff woff2 ttf eot mp4 webm` (or `PNG JPG JPEG`); no query string, or `ver=` with `A-Za-z0-9._-` (at most 64). Such lines carry `wafb=skip` in the access log. IP blocks, rate limits and the WordPress gates still apply.
 
 What is given up: no Coraza rule sees the headers, cookies or path of these requests. The edge cannot know whether the file exists, so a request for a missing one reaches the application (WordPress serves it through `index.php`) uninspected. Leave the option off where that is not acceptable.
+
+### WAF learn sessions
+
+With `HAPROXY_WAF_LEARN=1`, one browser can work on one hostname for at most one hour without being stopped by the WAF's anomaly score. Off (the default), the configuration is unchanged, no file is created and the API below answers 404.
+
+The API uses the normal API key. Times are Unix seconds.
+
+| Call | Answer |
+|------|--------|
+| `GET /api/waf-learn/status` | `{enabled, rendered, now, max_seconds}`; `rendered`: the running HAProxy has the rules |
+| `POST /api/waf-learn/sessions` with `{id, host, link_hash, link_expires, expires}` | 201 and the session; 400 for a bad field (`expires` more than 3600 s ahead, `link_expires` more than 600 s ahead or after `expires`); 409 if the id exists or the host has a live session |
+| `GET /api/waf-learn/sessions` | a list of sessions (ended ones for a day) |
+| `GET /api/waf-learn/sessions/<id>` | `{id, host, state, end_reason?, created, link_expires, expires, enrolled_at?, address?, cdn_headers?}`; `state` is `pending`, `enrolled` or `ended`; `end_reason` is `expired`, `link_expired`, `deleted` or `cdn`; `cdn_headers` is a list of header names |
+| `DELETE /api/waf-learn/sessions/<id>` | `{"ended": true}` once the running HAProxy has no entry for it (also for an unknown id); 503 if that could not be confirmed: try again |
+
+`id` is `wl_` and 26 characters `a-z2-7`; `link_hash` is the SHA-256 (hex) of the link's token, which is 32 random bytes in base64url. No call extends or changes a session.
+
+Files, mode 0600, in `/etc/haproxy`: `waf_learn.map` (`<host>|<address>|<sha256 of the cookie> <expiry>:<id>`) and `waf_learn_sessions.json`. Neither holds a token or a cookie. HAProxy compares the expiry with its own clock, so a session ends on time without the API. Both files are cleaned at start-up, before HAProxy runs, and are not part of a configuration rollback.
+
+Tests: `scripts/test-waf-learn-api.py`.
 
 ## Non-WHP deployments (standalone edges)
 
