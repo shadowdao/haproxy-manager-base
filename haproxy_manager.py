@@ -4498,6 +4498,8 @@ def build_config(cursor, leave_out=frozenset()):
         coraza_spoe_backend = coraza_spoe_backend,
         coraza_skip_static = coraza_skip_static,
         coraza_deny_unseen_body = coraza_deny_unseen_body,
+        waf_learn_map = waf_learn_map_ready(),
+        waf_learn_cdn_headers = WAF_LEARN_CDN_HEADERS,
         suspension_enabled = suspension_enabled,
         default_splash = default_splash,
         http3_disabled = http3_disabled,
@@ -5565,6 +5567,22 @@ class WafLearnError(ConfigError):
 def waf_learn_enabled():
     raw = os.environ.get('HAPROXY_WAF_LEARN', '').strip().lower()
     return raw in ('1', 'true', 'yes', 'on') and bool(os.environ.get('HAPROXY_CORAZA_SPOE_BACKEND'))
+
+
+def waf_learn_map_ready():
+    """The map's path for the listener template, or None: render no learn rules.
+
+    HAProxy refuses a configuration that names a missing map.
+    """
+    if not waf_learn_enabled():
+        return None
+    try:
+        os.close(os.open(WAF_LEARN_MAP_PATH, os.O_RDONLY | os.O_CREAT, 0o600))
+    except OSError as e:
+        logger.error("WAF learn: cannot create %s (%s), learn rules are left out",
+                     WAF_LEARN_MAP_PATH, e.strerror)
+        return None
+    return WAF_LEARN_MAP_PATH
 
 
 def waf_learn_host(value):

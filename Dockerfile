@@ -193,6 +193,7 @@ RUN python3 /haproxy/scripts/test-wpadmin-gate.py \
  && python3 /haproxy/scripts/test-cert-scripts.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-body-inspection.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-client-abort.py \
+ && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-waf-learn-rules.py \
  && REQUIRE_REAL_HAPROXY=1 python3 /haproxy/scripts/test-upgrade-compat.py \
  && python3 /haproxy/scripts/test-gunicorn-socket-timeouts.py \
  && python3 /haproxy/scripts/test-gunicorn-access-logging.py \

@@ -568,7 +568,13 @@ The API uses the normal API key. Times are Unix seconds.
 
 Files, mode 0600, in `/etc/haproxy`: `waf_learn.map` (`<host>|<address>|<sha256 of the cookie> <expiry>:<id>`) and `waf_learn_sessions.json`. Neither holds a token or a cookie. HAProxy compares the expiry with its own clock, so a session ends on time without the API. Both files are cleaned at start-up, before HAProxy runs, and are not part of a configuration rollback.
 
-Tests: `scripts/test-waf-learn-api.py`.
+**Who matches.** A request belongs to a session only over TLS (HTTP/3 too), with exactly one `__Host-whp-learn` cookie, for the session's hostname, from the enrolled address (IPv6: the same /64), and before the expiry. HAProxy removes the cookie from every request, so neither the WAF's audit log nor the site sees it. It gives Coraza the session id in `X-WHP-WAF-Learn`, a header that a client cannot set.
+
+**What passes.** Only a denial by the anomaly score (949110) or by 933180, and only if Coraza's list of matched rules contains no 921xxx (request smuggling), no 944xxx (Log4Shell), no 2096xx and no id from 190000 to 199999 (the detection-only copies of other denies, `coraza-spoa/pre-crs-denies.conf`). Everything else is blocked as usual, and blocked addresses, suspension and rate limits come first. The cases are in `scripts/test-fixtures/waf-learn-cases.json`; WHP uses the same file.
+
+Limit: after `DELETE`, a worker that is still draining old connections from an earlier reload keeps its own copy of the map until it exits. The expiry applies there as well.
+
+Tests: `scripts/test-waf-learn-api.py`, `scripts/test-waf-learn-rules.py` (with `WAF_LEARN_CORAZA=<host:port>` also against a real coraza-spoa with 949110 enforced).
 
 ## Non-WHP deployments (standalone edges)
 

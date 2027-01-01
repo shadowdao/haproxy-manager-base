@@ -173,6 +173,11 @@ SCENARIOS = (
     ('http3-off', {
         'HAPROXY_HTTP3': 'off',
     }),
+    ('waf-learn', {
+        'HAPROXY_SUSPENSION_ENABLED': 'true',
+        'HAPROXY_CORAZA_SPOE_BACKEND': '127.0.0.1:9000',
+        'HAPROXY_WAF_LEARN': '1',
+    }),
 )
 
 
@@ -373,7 +378,7 @@ def render(scenario_name, env_overrides, workdir):
     saved_env = {}
     for key in ('HAPROXY_SUSPENSION_ENABLED', 'HAPROXY_CORAZA_SPOE_BACKEND',
                 'HAPROXY_DEFAULT_SPLASH', 'HAPROXY_NBTHREAD',
-                'HAPROXY_HTTP3'):
+                'HAPROXY_HTTP3', 'HAPROXY_WAF_LEARN'):
         saved_env[key] = os.environ.pop(key, None)
     os.environ.update(env_overrides)
 
@@ -409,6 +414,7 @@ def assert_scenario_branches(scenario_name, config_path, env_overrides):
                    env_overrides.get('HAPROXY_DEFAULT_SPLASH') != 'off'),
         'nbthread': ('\n    nbthread 1\n',
                      env_overrides.get('HAPROXY_NBTHREAD') == '1'),
+        'waf-learn': ('waf_learn_pass', 'HAPROXY_WAF_LEARN' in env_overrides),
         # Health-check timing is unconditional: every scenario carries it.
         'check-timing': ('\n    default-server          inter 30s fastinter 10s '
                          'downinter 30s rise 2 fall 3 no-sni-auto no-check-sni-auto\n', True),
