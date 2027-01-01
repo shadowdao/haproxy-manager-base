@@ -58,6 +58,7 @@ COPY mpguard/ /whp/mpguard/
 # The source itself is cloned from GitHub over HTTPS (not proxied).
 RUN git clone --depth 1 --branch "${CORAZA_SPOA_VERSION}" \
         https://github.com/corazawaf/coraza-spoa.git . \
+    && { grep -qF 'ruleID >= 190000 && ruleID < 200000' internal/application.go || { echo "coraza-spoa ${CORAZA_SPOA_VERSION} no longer exports rule ids 190000-199999 in rule_ids: the copies in pre-crs-denies.conf would be invisible to HAProxy; give them ids it exports" >&2; exit 1; }; } \
     && mkdir internal/whpmpguard \
     && cp /whp/mpguard/*.go internal/whpmpguard/ \
     && rm -f internal/whpmpguard/*_test.go \
@@ -101,7 +102,7 @@ ARG PKG_CACHE=
 COPY ./scripts/pkg-cache-repos.sh /usr/local/sbin/pkg-cache-repos.sh
 COPY ./keys/pkg-cache/ /usr/local/share/pkg-cache/
 WORKDIR /src
-COPY config.yaml pre-overrides.conf app-exclusions.conf overrides.conf local-overrides.conf ./
+COPY config.yaml pre-overrides.conf app-exclusions.conf pre-crs-denies.conf overrides.conf local-overrides.conf ./
 COPY mpguard/ ./mpguard/
 COPY waf-tests/ ./waf-tests/
 RUN eval "$(/usr/local/sbin/pkg-cache-repos.sh go-env)" \
@@ -126,6 +127,7 @@ COPY config.yaml /etc/coraza-spoa/config.yaml
 COPY overrides.conf /etc/coraza/overrides.conf
 COPY pre-overrides.conf /etc/coraza/pre-overrides.conf
 COPY app-exclusions.conf /etc/coraza/app-exclusions.conf
+COPY pre-crs-denies.conf /etc/coraza/pre-crs-denies.conf
 COPY local-overrides.conf /etc/coraza/local-overrides.conf
 COPY host-exceptions/ /etc/coraza/host-exceptions/
 COPY --from=catalog /out/rules-catalog.json /etc/coraza/rules-catalog.json

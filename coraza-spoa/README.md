@@ -50,6 +50,7 @@ The haproxy-manager template engine sees the env var and renders the SPOE config
 | `Dockerfile` | Multi-stage build (golang:1.26 → distroless), pinned to upstream coraza-spoa tag |
 | `config.yaml` | SPOA listener config + one named application `haproxy` |
 | `overrides.conf` | Day-one enforce list (`ctl:ruleEngine=On` for high-confidence rule IDs) |
+| `pre-crs-denies.conf` | Detection-only copies (1996xx) of the 2096xx denies in `overrides.conf`, loaded directly before the CRS; see "Detection-only copies" |
 | `app-exclusions.conf` | Built-in, pass-only, target-scoped CRS exclusions for specific applications (Dolibarr editor fields), loaded before the CRS rules; ids 992900001-099 |
 | `waf-tests/` | Go tests (real Coraza + CRS) that pin `app-exclusions.conf` and the multipart rules in `overrides.conf`; run in the image build (`waftest` stage). `waf-tests/php-parity/run.sh` (Docker, not in the build) checks them against real PHP 8.3/8.5 |
 | `mpguard/` | Raw-body multipart pre-check compiled into the coraza-spoa binary (copied in as `internal/whpmpguard`, wrapping Coraza's multipart body processor); feeds deny rules 209646-209649. Unit tests run in the `waftest` stage |
@@ -112,6 +113,19 @@ shows both. Nothing flattens or drops them.
 
 Local rehearsal (no real registry is touched): `scripts/e2e-coraza-multiarch.sh`
 (usage in its header).
+
+## Detection-only copies (`pre-crs-denies.conf`, 1996xx)
+
+The rules 209610-209616 and 209630-209649 deny on their own merit, but load after the CRS. When a request also reaches the anomaly threshold, 949110 ends it first and the 2096xx rule never runs. `pre-crs-denies.conf` has a copy of each, with the same conditions and only `pass,nolog`, so that `txn.coraza.rule_ids` (`wrules=` in the access log) names it: id 1996xx for 2096xx.
+
+- The copies change no verdict, score, severity or reported rule.
+- `txn.coraza.rule_ids` lists only ids 910000-959999 and 190000-199999. 2096xx and 99xxxxxxx are never in it; such a deny is visible only as `txn.coraza.ruleid`. The image build fails if the pinned coraza-spoa stops exporting 190000-199999.
+- A copy is listed when its original would deny: the multipart copies only with `CORAZA_MULTIPART_STRICT=1`.
+- Removing or overriding 2096xx does not affect its copy. The request then passes, and the copy is still listed.
+- The copies are `nolog`: they appear in neither the audit log nor `spoa.log`, and never make a request audit-relevant.
+- Do not override 1996xx. `ctl:ruleEngine=On` or `deny` on a copy changes verdicts.
+- 199690-199699 are reserved for copies that WHP renders into `pre-overrides.conf`.
+- Change a condition in both files. `waf-tests/deny_order_test.go` compares them, and fails for a new deny in `overrides.conf` that has no copy.
 
 ## Multipart strict mode (`CORAZA_MULTIPART_STRICT`, opt-in)
 

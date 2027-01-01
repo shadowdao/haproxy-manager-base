@@ -13,6 +13,8 @@ import (
 	corazaconf "github.com/corazawaf/coraza-coreruleset/coraza/v3"
 	lts "github.com/corazawaf/coraza-coreruleset/lts/v4"
 	"github.com/corazawaf/coraza/v3"
+	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
+	"github.com/corazawaf/coraza/v3/types"
 	"github.com/jcchavezs/mergefs"
 	"github.com/jcchavezs/mergefs/io"
 
@@ -62,12 +64,13 @@ SecRequestBodyJsonDepthLimit 64
 Include @crs-setup-lts.conf.example
 %s
 %s
+Include %s
 Include @owasp_crs_lts/*.conf
 Include %s
 %s
 SecRuleEngine DetectionOnly
 SecAuditEngine Off
-`, optIn, excl, abs("../overrides.conf"), promo)
+`, optIn, excl, abs("../pre-crs-denies.conf"), abs("../overrides.conf"), promo)
 }
 
 func abs(p string) string {
@@ -182,6 +185,10 @@ type verdict struct {
 	matched map[int]bool
 	// id -> "VAR:key" list for every match, for diagnostics
 	where map[int][]string
+	// what coraza-spoa puts into txn.coraza.rule_ids (see exported)
+	listed map[int]bool
+	// every TX variable and HIGHEST_SEVERITY, as "name=value", sorted
+	state []string
 }
 
 func (v verdict) ids() []int {
@@ -193,7 +200,14 @@ func (v verdict) ids() []int {
 	return o
 }
 
+// onRun, when set, sees every request passed to run (corpora in
+// deny_order_test.go collects the other tests' requests with it).
+var onRun func(req)
+
 func run(w coraza.WAF, r req) verdict {
+	if onRun != nil {
+		onRun(r)
+	}
 	tx := w.NewTransaction()
 	defer tx.Close()
 	tx.ProcessConnection("203.0.113.9", 4000, "10.0.0.1", 80)
@@ -233,7 +247,7 @@ func run(w coraza.WAF, r req) verdict {
 		}
 		it, _ = tx.ProcessRequestBody()
 	}
-	v := verdict{blocked: it != nil, matched: map[int]bool{}, where: map[int][]string{}}
+	v := verdict{blocked: it != nil, matched: map[int]bool{}, where: map[int][]string{}, listed: exported(tx), state: txState(tx)}
 	if it != nil {
 		v.rule, v.status, v.action = it.RuleID, it.Status, it.Action
 	}
@@ -245,6 +259,31 @@ func run(w coraza.WAF, r req) verdict {
 		}
 	}
 	return v
+}
+
+// exported is the rule list coraza-spoa v0.9.2 returns to HAProxy when the
+// request phase ends (internal/application.go, exportWAFMetrics and
+// isAttackRule): matches with a message and an id in these ranges. The
+// Dockerfile checks that the pinned version still exports 190000-199999.
+func exported(tx types.Transaction) map[int]bool {
+	out := map[int]bool{}
+	for _, mr := range tx.MatchedRules() {
+		id := mr.Rule().ID()
+		if mr.Message() != "" && (id >= 910000 && id < 960000 || id >= 190000 && id < 200000) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func txState(tx types.Transaction) []string {
+	vars := tx.(plugintypes.TransactionState).Variables()
+	out := []string{"HIGHEST_SEVERITY=" + vars.HighestSeverity().Get()}
+	for _, m := range vars.TX().FindAll() {
+		out = append(out, m.Key()+"="+m.Value())
+	}
+	sort.Strings(out)
+	return out
 }
 
 // form renders an application/x-www-form-urlencoded body with the args in

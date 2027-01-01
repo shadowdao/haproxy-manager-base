@@ -342,7 +342,7 @@ func TestDifferentialRuleInvariants(t *testing.T) {
 func TestRuleIDsUniqueAcrossImage(t *testing.T) {
 	idRx := regexp.MustCompile(`(?m)^[^#\n]*?\bid:'?(\d+)`)
 	seen := map[string]string{}
-	for _, f := range []string{"../config.yaml", "../pre-overrides.conf", "../app-exclusions.conf", "../overrides.conf", "../local-overrides.conf"} {
+	for _, f := range []string{"../config.yaml", "../pre-overrides.conf", "../app-exclusions.conf", "../pre-crs-denies.conf", "../overrides.conf", "../local-overrides.conf"} {
 		b, err := os.ReadFile(abs(f))
 		if err != nil {
 			t.Fatal(err)

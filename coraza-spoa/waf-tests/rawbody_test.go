@@ -3,6 +3,7 @@ package waftests
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	gomultipart "mime/multipart"
 	"net/textproto"
 	"strings"
@@ -251,4 +252,48 @@ func TestRawBodyLogdata(t *testing.T) {
 			t.Errorf("logdata %q", mr.Data())
 		}
 	}
+}
+
+// randomBodies builds n multipart bodies (boundary XB) from the tokens both
+// parsers care about: delimiters, CR, LF, padding, header lines, QP.
+func randomBodies(n int, seed int64) []string {
+	toks := []string{"--XB", "--XB--", "\r\n", "\r\n", "\r\n", "\n", "\r", " ", "\t", "-",
+		"Content-Disposition: form-data; name=\"a\"", "Content-Disposition: form-data; name=\"b\"; filename=\"f.txt\"",
+		"Content-Type: text/plain", "Content-Transfer-Encoding: quoted-printable", "Content-Transfer-Encoding: binary",
+		"\r\n\r\n", "v1", "v=3D2", "x", ":", "--XBz", "\r\n--XB\r\n", "\r\n--XB--\r\n",
+		// Padding toward PHP's 5120-byte header buffer (MaxLine is 4096).
+		"X-Pad: " + strings.Repeat("A", 1900), strings.Repeat("B", 1300)}
+	rng := rand.New(rand.NewSource(seed))
+	hdrs := []string{`Content-Disposition: form-data; name="a"`, `Content-Disposition: form-data; name="b"; filename="f.txt"`,
+		"Content-Type: text/plain", "Content-Transfer-Encoding: binary", "Content-Transfer-Encoding: quoted-printable",
+		"X-Pad: " + strings.Repeat("A", 2000)}
+	pick := func(p float64, a, b string) string {
+		if rng.Float64() < p {
+			return a
+		}
+		return b
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		// Structured bodies (parts, header lines, values) with a small chance
+		// of damage at every seam, so a good share is still let through.
+		var b strings.Builder
+		for p, m := 0, 1+rng.Intn(3); p < m; p++ {
+			b.WriteString(pick(0.9, "--XB", toks[rng.Intn(len(toks))]))
+			b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]))
+			b.WriteString(hdrs[rng.Intn(2)])
+			if rng.Intn(3) == 0 {
+				b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]) + hdrs[2+rng.Intn(4)])
+			}
+			b.WriteString(pick(0.85, "\r\n\r\n", toks[rng.Intn(len(toks))]))
+			for k, kk := 0, rng.Intn(5); k < kk; k++ {
+				b.WriteString(toks[rng.Intn(len(toks))])
+			}
+			b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]))
+		}
+		b.WriteString(pick(0.85, "--XB--", toks[rng.Intn(len(toks))]))
+		b.WriteString(pick(0.7, "\r\n", toks[rng.Intn(len(toks))]))
+		out = append(out, b.String())
+	}
+	return out
 }

@@ -96,6 +96,11 @@ applications:
       # must also run before the CRS rules they exempt. See the file header.
       Include /etc/coraza/app-exclusions.conf
 
+      # Detection-only copies of the 2096xx denies in overrides.conf: they
+      # never block, they only put 1996xx into txn.coraza.rule_ids when the
+      # anomaly score (949110) ends the request before the original runs.
+      Include /etc/coraza/pre-crs-denies.conf
+
       Include @owasp_crs_lts/*.conf
 
       # WHP-specific overrides — day-one enforce list, plus tuning for
