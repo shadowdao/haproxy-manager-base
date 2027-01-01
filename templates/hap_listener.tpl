@@ -81,7 +81,7 @@ frontend web
     #        wscore the inbound anomaly score. Set by coraza-spoa via the
     #        exportRuleIDs SPOE arg (hap_coraza_spoe_engine.tpl). All "-"
     #        when the WAF is off; wrule is "-" unless Coraza interrupted.
-    log-format "%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq %hr %hs %{+Q}r cip=%[var(txn.real_ip)] id=%ID host=%[capture.req.hdr(0)] ua=%[capture.req.hdr(1)] sni=%[ssl_fc_sni] hv=%[fc_http_major] wafb=%[var(txn.waf_body)] wafe=%[var(txn.coraza.error)] wrule=%[var(txn.coraza.ruleid)] wrules=%[var(txn.coraza.rule_ids)] wscore=%[var(txn.coraza.anomaly_score)]"
+    log-format "%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq %hr %hs %{+Q}r cip=%[var(txn.real_ip)] id=%ID host=%[capture.req.hdr(0)] ua=%[capture.req.hdr(1)] sni=%[ssl_fc_sni] hv=%[fc_http_major] wafb=%[var(txn.waf_body)] wafe=%[var(txn.coraza.error)] wrule=%[var(txn.coraza.ruleid)] wrules=%[var(txn.coraza.rule_ids)] wscore=%[var(txn.coraza.anomaly_score)]{% if waf_learn_map %} learn=%[var(txn.learn_log)]{% endif %}"
 
 {%- if panel_app %}
     # Panel app route: how much of the buffer the request line and headers take,
@@ -243,11 +243,14 @@ frontend web
     acl pxauth_xri_private req.hdr_ip(X-Real-IP) 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
 {%- if waf_learn_map %}
 
-    # --- WAF learn sessions (opt-in, HAPROXY_WAF_LEARN), part 1 of 3 --------
+    # --- WAF learn sessions (opt-in, HAPROXY_WAF_LEARN), part 1 of 4 --------
     # For at most one hour, one enrolled browser on one hostname is not stopped
     # by the anomaly score. The session id goes to Coraza in X-WHP-WAF-Learn,
     # which only this edge may set.
     http-request del-header X-WHP-WAF-Learn
+    # X-WHP-Learn-Addr and X-WHP-Learn-CDN tell the enrolment page who is asking
+    # (part 3). "_" counts as "-" there, so those spellings go too.
+    http-request del-header ^x[-_]whp[-_]learn[-_] -m reg
     # A peer that is not trusted but sends forwarding headers is a CDN or proxy
     # this edge does not know: the address seen is not the visitor's. Note the
     # header names here, before the rules below delete them. An authenticated
@@ -288,7 +291,7 @@ frontend web
     http-request set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }
 {%- if waf_learn_map %}
 
-    # --- WAF learn sessions, part 2 of 3: does this request belong to one? ---
+    # --- WAF learn sessions, part 2 of 4: does this request belong to one? ---
     # Map line: "<host>|<address>|<sha256 of the cookie> <expiry>:<session id>".
     # HAProxy compares the expiry with its own clock, so a session ends on time
     # whatever else has stopped, and an entry further ahead than one hour never
@@ -303,6 +306,8 @@ frontend web
     http-request set-var(txn.learn_now) date() if learn_entry_ok
     http-request set-var(txn.learn_left) var(txn.learn_entry),field(1,:),sub(txn.learn_now) if learn_entry_ok
     http-request set-var(txn.learn_id) var(txn.learn_entry),field(2,:) if learn_entry_ok { var(txn.learn_left) -m int gt 0 } { var(txn.learn_left) -m int le 3600 }
+    # Access log: "-", "<id>:none", or "<id>:pass" (part 4).
+    http-request set-var(txn.learn_log) var(txn.learn_id),concat(:none) if { var(txn.learn_id) -m found }
     # The cookie stays at the edge: neither the WAF (its audit log) nor the site
     # gets it. A browser sends it once, in one Cookie line; what is left of a
     # hand-made request with several copies loses its Cookie header.
@@ -954,6 +959,25 @@ frontend web
 {%- endfor %}
 {%- endif %}
 
+{%- if waf_learn_map %}
+
+    # --- WAF learn sessions, part 3 of 4: the page that enrols a browser -----
+    # https://<site>/.well-known/whp-learn is answered by the :8080 app, which
+    # believes these two headers: the address as part 2 compares it, and the
+    # forwarding headers of an unknown CDN. "allow" ends the rules here, so the
+    # link's token never gets into the WAF's audit log. Blocked addresses and
+    # suspended sites have another path by now.
+    # The app gets no body without a declared length of 1 to 1024 bytes. Compared
+    # as text, so that no huge number can wrap around.
+    acl learn_page path /.well-known/whp-learn
+    acl learn_body_ok req.fhdr(content-length) -m reg ^([1-9][0-9]{0,2}|10[01][0-9]|102[0-4])$
+    http-request deny deny_status 413 if learn_page { ssl_fc } METH_POST !learn_body_ok
+    http-request set-header X-WHP-Learn-Addr %[var(txn.learn_addr)] if learn_page { ssl_fc }
+    http-request set-header X-WHP-Learn-CDN %[var(txn.learn_cdn)] if learn_page { ssl_fc }
+    use_backend default-backend if learn_page { ssl_fc }
+    http-request allow if learn_page { ssl_fc }
+{%- endif %}
+
     # CVE-2026-109618 (GHSA-w8hw-w9fx-j79w, PHP "RCE via OOM corruption"),
     # vector (a): a multipart/form-data body with no declared length is not
     # bounded by post_max_size -- PHP's multipart parser keeps reading it. A
@@ -1125,7 +1149,7 @@ frontend web
 {%- if waf_learn_map %}
     http-request del-header X-WHP-WAF-Learn
 
-    # --- WAF learn sessions, part 3 of 3: let this request pass? ------------
+    # --- WAF learn sessions, part 4 of 4: let this request pass? ------------
     # Only a denial by the anomaly score (949110) or by 933180, which has a deny
     # of its own, and only if Coraza's list of matched rules is there and names
     # none of these, which would have been denied for themselves:
@@ -1138,6 +1162,7 @@ frontend web
     acl learn_rules_listed var(txn.coraza.rule_ids) -m reg ^[0-9]+(,[0-9]+)*$
     acl learn_never var(txn.coraza.rule_ids) -m reg -- (^|,)(921[0-9]{3}|944[0-9]{3}|19[0-9]{4}|2096[0-9]{2})(,|$)
     http-request set-var(txn.waf_learn_pass) bool(true) if { var(txn.learn_id) -m found } { var(txn.coraza.action) -m str deny } learn_rule learn_rules_listed !learn_never
+    http-request set-var(txn.learn_log) var(txn.learn_id),concat(:pass) if { var(txn.waf_learn_pass) -m bool }
 {%- endif %}
 
     # Enforce Coraza's verdict. The SPOA sets var(txn.coraza.action) to

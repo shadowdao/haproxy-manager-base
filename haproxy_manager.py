@@ -5941,6 +5941,64 @@ def waf_learn_session_delete(session_id):
                                                   'ended, try again'}), 503
 
 
+# The page below is the only route of this app that reads a body.
+WAF_LEARN_MAX_BODY = 1024
+default_app.config['MAX_CONTENT_LENGTH'] = WAF_LEARN_MAX_BODY
+
+
+@default_app.route('/.well-known/whp-learn', methods=_ANY_METHOD)
+def waf_learn_page():
+    """Show what the link does (GET), or use it (POST of {"token": ...}).
+
+    :8080 listens on all interfaces, also for the site containers: only HAProxy
+    on this host is believed, and only on the one route where it sets
+    X-WHP-Learn-Addr itself (it deletes a client's on all others).
+    """
+    host = waf_learn_host(request.host)
+    address = request.headers.get('X-WHP-Learn-Addr')
+    if not waf_learn_enabled() or request.remote_addr != '127.0.0.1' or host is None or not address:
+        abort(404)
+    nonce = secrets.token_urlsafe(18)
+    cookie = None
+    if request.method in ('GET', 'HEAD'):
+        answer, code = render_template('waf_learn.html', host=host, nonce=nonce), 200
+    elif request.method == 'POST':
+        cdn = [h for h in request.headers.get('X-WHP-Learn-CDN', '').split(';') if h]
+        token, answer, code = None, {'status': 'cdn' if cdn else 'invalid'}, 403
+        # A page of another site can make a browser send a POST, but not with
+        # this Origin. No length (a chunked body) means no limit: not read.
+        if (request.headers.get('Origin') == 'https://' + host
+                and 0 < (request.content_length or 0) <= WAF_LEARN_MAX_BODY):
+            body = request.get_json(force=True, silent=True)
+            token = body.get('token') if isinstance(body, dict) else None
+        try:
+            enrolled = waf_learn_enrol(host, token, address, cdn)
+            if enrolled:
+                cookie, expires = enrolled
+                answer, code = {'status': 'enrolled', 'expires': expires}, 200
+        except (ConfigError, OSError) as e:
+            logger.error("WAF learn: enrolment for %s failed (%s)", host, type(e).__name__)
+            answer, code = {'status': 'retry'}, 503
+    else:
+        answer, code = {'status': 'invalid'}, 405
+    response = default_app.make_response((answer, code))
+    response.headers.update({
+        'Cache-Control': 'no-store',
+        'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy':
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    })
+    if cookie:
+        response.headers['Set-Cookie'] = (
+            f'__Host-whp-learn={cookie}; Secure; HttpOnly; SameSite=Strict; Path=/; '
+            f'Max-Age={max(0, expires - int(time.time()))}')
+    return response
+
+
 def start_haproxy():
     if not is_process_running('haproxy'):
         try:
