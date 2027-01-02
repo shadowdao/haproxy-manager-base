@@ -81,7 +81,7 @@ frontend web
     #        wscore the inbound anomaly score. Set by coraza-spoa via the
     #        exportRuleIDs SPOE arg (hap_coraza_spoe_engine.tpl). All "-"
     #        when the WAF is off; wrule is "-" unless Coraza interrupted.
-    log-format "%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq %hr %hs %{+Q}r cip=%[var(txn.real_ip)] id=%ID host=%[capture.req.hdr(0)] ua=%[capture.req.hdr(1)] sni=%[ssl_fc_sni] hv=%[fc_http_major] wafb=%[var(txn.waf_body)] wafe=%[var(txn.coraza.error)] wrule=%[var(txn.coraza.ruleid)] wrules=%[var(txn.coraza.rule_ids)] wscore=%[var(txn.coraza.anomaly_score)]"
+    log-format "%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq %hr %hs %{+Q}r cip=%[var(txn.real_ip)] id=%ID host=%[capture.req.hdr(0)] ua=%[capture.req.hdr(1)] sni=%[ssl_fc_sni] hv=%[fc_http_major] wafb=%[var(txn.waf_body)] wafe=%[var(txn.coraza.error)] wrule=%[var(txn.coraza.ruleid)] wrules=%[var(txn.coraza.rule_ids)] wscore=%[var(txn.coraza.anomaly_score)]{% if waf_learn_map %} learn=%[var(txn.learn_log)]{% endif %}"
 
 {%- if panel_app %}
     # Panel app route: how much of the buffer the request line and headers take,
@@ -241,6 +241,27 @@ frontend web
     acl pxauth_xri_single req.hdr_cnt(X-Real-IP) eq 1
     acl pxauth_xri_parses req.hdr_ip(X-Real-IP) -m found
     acl pxauth_xri_private req.hdr_ip(X-Real-IP) 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
+{%- if waf_learn_map %}
+
+    # --- WAF learn sessions (opt-in, HAPROXY_WAF_LEARN), part 1 of 4 --------
+    # For at most one hour, one enrolled browser on one hostname is not stopped
+    # by the anomaly score. The session id goes to Coraza in X-WHP-WAF-Learn,
+    # which only this edge may set.
+    http-request del-header X-WHP-WAF-Learn
+    # X-WHP-Learn-Addr and X-WHP-Learn-CDN tell the enrolment page who is asking
+    # (part 3). "_" counts as "-" there, so those spellings go too.
+    http-request del-header ^x[-_]whp[-_]learn[-_] -m reg
+    # A peer that is not trusted but sends forwarding headers is a CDN or proxy
+    # this edge does not know: the address seen is not the visitor's. Note the
+    # header names here, before the rules below delete them. An authenticated
+    # proxy counts as trusted when its X-Real-IP is going to be used.
+    http-request set-var(txn.learn_peer) bool(true) if from_trusted_proxy
+    http-request set-var(txn.learn_peer) bool(true) if pxauth_ok pxauth_xri_single pxauth_xri_parses !pxauth_xri_private
+    http-request set-var(txn.learn_cdn) str()
+{%- for name in waf_learn_cdn_headers %}
+    http-request set-var(txn.learn_cdn) var(txn.learn_cdn),concat({{ name }};) if !{ var(txn.learn_peer) -m found } { req.fhdr_cnt({{ name }}) gt 0 }
+{%- endfor %}
+{%- endif %}
 
     http-request del-header CF-Connecting-IP if !from_trusted_proxy
     http-request del-header X-Real-IP        if !from_trusted_proxy !pxauth_ok
@@ -268,6 +289,37 @@ frontend web
     # txn.real_ip unset (tracking, IP blocks and the WAF would then see
     # nothing): fall back to the TCP source.
     http-request set-var(txn.real_ip) src if !{ var(txn.real_ip) -m found }
+{%- if waf_learn_map %}
+
+    # --- WAF learn sessions, part 2 of 4: does this request belong to one? ---
+    # Map line: "<host>|<address>|<sha256 of the cookie> <expiry>:<session id>".
+    # HAProxy compares the expiry with its own clock, so a session ends on time
+    # whatever else has stopped, and an entry further ahead than one hour never
+    # matches. Everything that is missing or malformed means no match.
+    # IPv6 is matched per /64. ipmask turns an IPv4-mapped or 6to4 address into
+    # its IPv4 address; enrolment stores this very value, so both always agree.
+    http-request set-var(txn.learn_addr) var(txn.real_ip),ipmask(32,64)
+    http-request set-var(txn.learn_hash) req.cook(__Host-whp-learn),sha2(256),hex,lower if { ssl_fc } { req.cook_cnt(__Host-whp-learn) eq 1 } { req.cook(__Host-whp-learn) -m len 43 }
+    http-request set-var(txn.learn_key) req.fhdr(host),host_only,lower,concat(|,txn.learn_addr,|),concat(,txn.learn_hash) if { var(txn.learn_hash) -m found } { var(txn.learn_addr) -m found }
+    http-request set-var(txn.learn_entry) var(txn.learn_key),map_str({{ waf_learn_map }}) if { var(txn.learn_key) -m found }
+    acl learn_entry_ok var(txn.learn_entry) -m reg ^[0-9]{1,10}:wl_[a-z2-7]{26}$
+    http-request set-var(txn.learn_now) date() if learn_entry_ok
+    http-request set-var(txn.learn_left) var(txn.learn_entry),field(1,:),sub(txn.learn_now) if learn_entry_ok
+    http-request set-var(txn.learn_id) var(txn.learn_entry),field(2,:) if learn_entry_ok { var(txn.learn_left) -m int gt 0 } { var(txn.learn_left) -m int le 3600 }
+    # Access log: "-", "<id>:none", or "<id>:pass" (part 4).
+    http-request set-var(txn.learn_log) var(txn.learn_id),concat(:none) if { var(txn.learn_id) -m found }
+    # The cookie stays at the edge: neither the WAF (its audit log) nor the site
+    # gets it. A browser sends it once, in one Cookie line; what is left of a
+    # hand-made request with several copies loses its Cookie header.
+    # These run on every request, before the rate limits: no two neighbouring
+    # parts of a pattern may match the same blanks (quadratic backtracking).
+    http-request del-header Cookie if { req.fhdr_cnt(cookie) eq 1 } { req.fhdr(cookie) -m reg '^[ \t]*__Host-whp-learn[ \t]*=[^;]*(;[ \t]*)?$' }
+{%- for _ in range(2) %}
+    http-request replace-header Cookie '^[ \t]*__Host-whp-learn[ \t]*=[^;]*(;[ \t]*)?(.*)$' '\2'
+    http-request replace-header Cookie '^(.*?);[ \t]*__Host-whp-learn[ \t]*=[^;]*(.*)$' '\1\2'
+{%- endfor %}
+    http-request del-header Cookie if { req.fhdr(cookie) -m reg '(^|;)[ \t]*__Host-whp-learn[ \t]*=' }
+{%- endif %}
 
 {%- if panel_app %}
     # --- Panel app route (opt-in, panel-app-route.json): which requests -----
@@ -909,6 +961,31 @@ frontend web
 {%- endfor %}
 {%- endif %}
 
+{%- if waf_learn_map %}
+
+    # --- WAF learn sessions, part 3 of 4: the page that enrols a browser -----
+    # https://<site>/.well-known/whp-learn is answered by the :8080 app, which
+    # believes these two headers: the address as part 2 compares it, and the
+    # forwarding headers of an unknown CDN. "allow" ends the rules here, so the
+    # link's token never gets into the WAF's audit log. Blocked addresses and
+    # suspended sites have another path by now.
+    # The app gets no body without a declared length of 1 to 1024 bytes. Compared
+    # as text, so that no huge number can wrap around.
+    acl learn_page path /.well-known/whp-learn
+    acl learn_body_ok req.fhdr(content-length) -m reg ^([1-9][0-9]{0,2}|10[01][0-9]|102[0-4])$
+    http-request deny deny_status 413 if learn_page { ssl_fc } METH_POST !learn_body_ok
+    # ... and only a complete one. http-buffer-request also lets a request go on
+    # when its headers have filled the buffer; the app's four threads, which
+    # serve the blocked, suspended and default pages too, would then wait for
+    # the client.
+    http-request set-var(txn.learn_body) req.hdr_val(content-length) if learn_page { ssl_fc } METH_POST
+    http-request deny deny_status 413 if learn_page { ssl_fc } METH_POST !{ req.body_len,sub(txn.learn_body) eq 0 }
+    http-request set-header X-WHP-Learn-Addr %[var(txn.learn_addr)] if learn_page { ssl_fc }
+    http-request set-header X-WHP-Learn-CDN %[var(txn.learn_cdn)] if learn_page { ssl_fc }
+    use_backend default-backend if learn_page { ssl_fc }
+    http-request allow if learn_page { ssl_fc }
+{%- endif %}
+
     # CVE-2026-109618 (GHSA-w8hw-w9fx-j79w, PHP "RCE via OOM corruption"),
     # vector (a): a multipart/form-data body with no declared length is not
     # bounded by post_max_size -- PHP's multipart parser keeps reading it. A
@@ -1036,6 +1113,9 @@ frontend web
     http-request deny deny_status 431 hdr x-whp-edge-block "headers-too-large-to-inspect" if waf_large_head !waf_body_complete !waf_bodyless_method
 {%- endif %}
     http-request set-header X-WHP-WAF-Body %[var(txn.waf_body)] if { var(txn.waf_body) -m found }
+{%- if waf_learn_map %}
+    http-request set-header X-WHP-WAF-Learn %[var(txn.learn_id)] if { var(txn.learn_id) -m found }
+{%- endif %}
 {%- if coraza_skip_static %}
 
     # --- Skip inspection of plain static files (opt-in) --------------------
@@ -1074,6 +1154,24 @@ frontend web
 
     http-request send-spoe-group coraza coraza-req{% if coraza_skip_static %} if !{ var(txn.waf_static) -m found }{% endif %}
     http-request del-header X-WHP-WAF-Body
+{%- if waf_learn_map %}
+    http-request del-header X-WHP-WAF-Learn
+
+    # --- WAF learn sessions, part 4 of 4: let this request pass? ------------
+    # Only a denial by the anomaly score (949110) or by 933180, which has a deny
+    # of its own, and only if Coraza's list of matched rules is there and names
+    # none of these, which would have been denied for themselves:
+    #   921xxx request smuggling, 944xxx Log4Shell family, 190000-199999 the
+    #   detection-only copies of other denies (coraza-spoa/pre-crs-denies.conf),
+    #   2096xx.
+    # Cases: scripts/test-fixtures/waf-learn-cases.json. WHP decides the same
+    # way from the same cases; change both.
+    acl learn_rule var(txn.coraza.ruleid) -m str 949110 933180
+    acl learn_rules_listed var(txn.coraza.rule_ids) -m reg ^[0-9]+(,[0-9]+)*$
+    acl learn_never var(txn.coraza.rule_ids) -m reg -- (^|,)(921[0-9]{3}|944[0-9]{3}|19[0-9]{4}|2096[0-9]{2})(,|$)
+    http-request set-var(txn.waf_learn_pass) bool(true) if { var(txn.learn_id) -m found } { var(txn.coraza.action) -m str deny } learn_rule learn_rules_listed !learn_never
+    http-request set-var(txn.learn_log) var(txn.learn_id),concat(:pass) if { var(txn.waf_learn_pass) -m bool }
+{%- endif %}
 
     # Enforce Coraza's verdict. The SPOA sets var(txn.coraza.action) to
     # "deny" / "drop" / "redirect" when a rule with the corresponding
@@ -1089,8 +1187,8 @@ frontend web
     # Response-phase deny stays as a bare 403 — outbound blocks are rare in
     # our config (Coraza response inspection is disabled by default) and
     # an HTML body on a 403 generated mid-response could land mid-stream.
-    http-request return status 403 content-type "text/html; charset=utf-8" hdr waf-block "request" hdr x-request-reference "%[unique-id]" lf-file /haproxy/errors/403-waf.html if { var(txn.coraza.action) -m str deny }
-    http-response deny deny_status 403 hdr waf-block "response" hdr x-request-reference "%[unique-id]" if { var(txn.coraza.action) -m str deny }
+    http-request return status 403 content-type "text/html; charset=utf-8" hdr waf-block "request" hdr x-request-reference "%[unique-id]" lf-file /haproxy/errors/403-waf.html if { var(txn.coraza.action) -m str deny }{% if waf_learn_map %} !{ var(txn.waf_learn_pass) -m bool }{% endif %}
+    http-response deny deny_status 403 hdr waf-block "response" hdr x-request-reference "%[unique-id]" if { var(txn.coraza.action) -m str deny }{% if waf_learn_map %} !{ var(txn.waf_learn_pass) -m bool }{% endif %}
     http-request silent-drop if { var(txn.coraza.action) -m str drop }
     http-response silent-drop if { var(txn.coraza.action) -m str drop }
     http-request redirect code 302 location %[var(txn.coraza.data)] if { var(txn.coraza.action) -m str redirect }

@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -211,18 +210,11 @@ func TestPHPParityBypassesAreRealAndDenied(t *testing.T) {
 	}
 }
 
-// Random bodies built from the tokens both parsers care about (delimiters,
-// CR, LF, padding, header lines, QP). Whatever the WAF lets through must
+// Random bodies (randomBodies, rawbody_test.go). Whatever the WAF lets through must
 // reach PHP exactly as the rules saw it. Deterministic seed; PARITY_N bodies.
 func TestPHPParityRandomBodies(t *testing.T) {
 	targets := phpTargets(t)
 	w := getWAF(t, true, false)
-	toks := []string{"--XB", "--XB--", "\r\n", "\r\n", "\r\n", "\n", "\r", " ", "\t", "-",
-		"Content-Disposition: form-data; name=\"a\"", "Content-Disposition: form-data; name=\"b\"; filename=\"f.txt\"",
-		"Content-Type: text/plain", "Content-Transfer-Encoding: quoted-printable", "Content-Transfer-Encoding: binary",
-		"\r\n\r\n", "v1", "v=3D2", "x", ":", "--XBz", "\r\n--XB\r\n", "\r\n--XB--\r\n",
-		// Padding toward PHP's 5120-byte header buffer (MaxLine is 4096).
-		"X-Pad: " + strings.Repeat("A", 1900), strings.Repeat("B", 1300)}
 	n := 3000
 	if v := os.Getenv("PARITY_N"); v != "" {
 		fmt.Sscan(v, &n)
@@ -231,37 +223,9 @@ func TestPHPParityRandomBodies(t *testing.T) {
 	if v := os.Getenv("PARITY_SEED"); v != "" {
 		fmt.Sscan(v, &seed)
 	}
-	rng := rand.New(rand.NewSource(seed))
-	hdrs := []string{`Content-Disposition: form-data; name="a"`, `Content-Disposition: form-data; name="b"; filename="f.txt"`,
-		"Content-Type: text/plain", "Content-Transfer-Encoding: binary", "Content-Transfer-Encoding: quoted-printable",
-		"X-Pad: " + strings.Repeat("A", 2000)}
-	pick := func(p float64, a, b string) string {
-		if rng.Float64() < p {
-			return a
-		}
-		return b
-	}
 	allowed := 0
-	for i := 0; i < n; i++ {
-		// Structured bodies (parts, header lines, values) with a small chance
-		// of damage at every seam, so a good share is still let through.
-		var b strings.Builder
-		for p, m := 0, 1+rng.Intn(3); p < m; p++ {
-			b.WriteString(pick(0.9, "--XB", toks[rng.Intn(len(toks))]))
-			b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]))
-			b.WriteString(hdrs[rng.Intn(2)])
-			if rng.Intn(3) == 0 {
-				b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]) + hdrs[2+rng.Intn(4)])
-			}
-			b.WriteString(pick(0.85, "\r\n\r\n", toks[rng.Intn(len(toks))]))
-			for k, kk := 0, rng.Intn(5); k < kk; k++ {
-				b.WriteString(toks[rng.Intn(len(toks))])
-			}
-			b.WriteString(pick(0.85, "\r\n", toks[rng.Intn(len(toks))]))
-		}
-		b.WriteString(pick(0.85, "--XB--", toks[rng.Intn(len(toks))]))
-		b.WriteString(pick(0.7, "\r\n", toks[rng.Intn(len(toks))]))
-		r := req{ctype: mpType, body: b.String()}
+	for _, body := range randomBodies(n, seed) {
+		r := req{ctype: mpType, body: body}
 		blocked, _, post, files := corazaView(w, r)
 		if blocked {
 			continue

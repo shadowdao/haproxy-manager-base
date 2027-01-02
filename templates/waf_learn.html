@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teach the firewall about your work</title>
+<style nonce="{{ nonce }}">
+body { margin: 0; padding: 48px 20px; background: #f4f5f7; color: #24292f; font: 17px/1.6 system-ui, sans-serif; }
+main { max-width: 560px; margin: 0 auto; padding: 32px; background: #fff; border: 1px solid #d8dce1; border-radius: 10px; }
+h1 { margin: 0 0 16px; font-size: 1.5rem; line-height: 1.3; }
+strong { overflow-wrap: anywhere; }
+button { padding: 12px 22px; border: 0; border-radius: 6px; background: #0b5cad; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+button:hover { background: #094a8c; }
+button:focus-visible, a:focus-visible { outline: 3px solid #f0a500; outline-offset: 2px; }
+button:disabled { background: #6b7480; cursor: default; }
+a { color: #0b5cad; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Teach the firewall about your work</h1>
+<div id="ask">
+<p>If you continue, this browser can work on <strong>{{ host }}</strong> for at most one hour without being stopped by most firewall blocks. Dangerous requests are still blocked.</p>
+<p>Blocks that you would have met are recorded. Whoever sent you this link can then allow them for good.</p>
+<p>The link works once, and only in this browser on this internet connection. Do not continue if you did not expect it.</p>
+<p><button id="go" type="button" disabled>Start on this browser</button></p>
+<noscript><p>This page needs JavaScript.</p></noscript>
+</div>
+<div id="result" role="status" aria-live="polite"></div>
+<div id="done" hidden>
+<p>Sign in to your site and do the work that was blocked. When you are finished, end the session in your hosting control panel.</p>
+<p><a href="/">Open {{ host }}</a></p>
+</div>
+</main>
+<script nonce="{{ nonce }}">
+(function () {
+  var token = location.hash.slice(1);
+  history.replaceState(null, '', location.pathname);
+  var button = document.getElementById('go'), result = document.getElementById('result');
+  var messages = {
+    invalid: 'This link is not valid any more. It works once, for a few minutes. Ask for a new one.',
+    cdn: 'This site is behind a CDN or proxy that this server does not know, so your own internet address cannot be seen. The session has been ended. Turn the CDN off for this hostname for a while, then ask for a new link.',
+    retry: 'This did not work just now. Please try again in a minute.'
+  };
+  function say(text) {
+    var p = document.createElement('p');
+    p.textContent = text;
+    result.replaceChildren(p);
+  }
+  if (!token) {
+    say(messages.invalid);
+    return;
+  }
+  button.disabled = false;
+  button.addEventListener('click', function () {
+    button.disabled = true;
+    fetch(location.pathname, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: token})
+    }).then(function (r) { return r.json(); }).then(function (answer) {
+      if (answer.status === 'enrolled') {
+        document.getElementById('ask').hidden = true;
+        document.getElementById('done').hidden = false;
+        say('This browser can work until ' + new Date(answer.expires * 1000).toLocaleTimeString() + '.');
+        return;
+      }
+      say(messages[answer.status] || messages.retry);
+      button.disabled = answer.status === 'invalid' || answer.status === 'cdn';
+    }).catch(function () {
+      say(messages.retry);
+      button.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>
