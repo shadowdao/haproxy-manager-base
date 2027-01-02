@@ -311,7 +311,9 @@ frontend web
     # The cookie stays at the edge: neither the WAF (its audit log) nor the site
     # gets it. A browser sends it once, in one Cookie line; what is left of a
     # hand-made request with several copies loses its Cookie header.
-    http-request del-header Cookie if { req.fhdr_cnt(cookie) eq 1 } { req.fhdr(cookie) -m reg '^[ \t]*__Host-whp-learn[ \t]*=[^;]*;?[ \t]*$' }
+    # These run on every request, before the rate limits: no two neighbouring
+    # parts of a pattern may match the same blanks (quadratic backtracking).
+    http-request del-header Cookie if { req.fhdr_cnt(cookie) eq 1 } { req.fhdr(cookie) -m reg '^[ \t]*__Host-whp-learn[ \t]*=[^;]*(;[ \t]*)?$' }
 {%- for _ in range(2) %}
     http-request replace-header Cookie '^[ \t]*__Host-whp-learn[ \t]*=[^;]*(;[ \t]*)?(.*)$' '\2'
     http-request replace-header Cookie '^(.*?);[ \t]*__Host-whp-learn[ \t]*=[^;]*(.*)$' '\1\2'
@@ -972,6 +974,12 @@ frontend web
     acl learn_page path /.well-known/whp-learn
     acl learn_body_ok req.fhdr(content-length) -m reg ^([1-9][0-9]{0,2}|10[01][0-9]|102[0-4])$
     http-request deny deny_status 413 if learn_page { ssl_fc } METH_POST !learn_body_ok
+    # ... and only a complete one. http-buffer-request also lets a request go on
+    # when its headers have filled the buffer; the app's four threads, which
+    # serve the blocked, suspended and default pages too, would then wait for
+    # the client.
+    http-request set-var(txn.learn_body) req.hdr_val(content-length) if learn_page { ssl_fc } METH_POST
+    http-request deny deny_status 413 if learn_page { ssl_fc } METH_POST !{ req.body_len,sub(txn.learn_body) eq 0 }
     http-request set-header X-WHP-Learn-Addr %[var(txn.learn_addr)] if learn_page { ssl_fc }
     http-request set-header X-WHP-Learn-CDN %[var(txn.learn_cdn)] if learn_page { ssl_fc }
     use_backend default-backend if learn_page { ssl_fc }

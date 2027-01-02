@@ -406,6 +406,49 @@ class Rules(Edge):
             self.assertNotIn(COOKIE, str(self.site_seen[-1]['headers'].get_all('Cookie')), lines)
             self.assertNotIn(COOKIE.lower().encode(), self.sent_to_waf())
 
+    def test_cookie_rules_take_linear_time(self):
+        """They run on every request, before any rate limit: a hand-made Cookie
+        must not cost more than an ordinary one of the same size."""
+        self.start()
+        self.agent.verdict = CLEAN
+        size = 14000
+        blanks = ' ' * size
+
+        def seconds(cookie):
+            ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+            ctx.check_hostname = False
+            conn = harness.http.client.HTTPSConnection('127.0.0.1', self.https_port, context=ctx, timeout=30,
+                                                       source_address=(ME, 0))
+            best = 99
+            try:
+                for _ in range(20):
+                    begun = time.perf_counter()
+                    conn.request('GET', '/', headers={'Host': SITE, 'Cookie': cookie})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 200)
+                    best = min(best, time.perf_counter() - begun)
+            finally:
+                conn.close()
+            return best
+        plain = seconds('a=' + 'b' * size)
+        for name, cookie in {
+                'value of blanks': NAME + '=' + blanks + 'x;y=1',
+                'value of blanks, no end': NAME + '=' + blanks + 'x',
+                'blanks after the semicolon': NAME + '=x;' + blanks + 'y=1',
+                'blanks before the equals sign': NAME + blanks + 'x',
+                'blanks in front': 'a;' + blanks + 'x',
+                'many semicolons': ';' * size,
+                'many semicolons and blanks': '; ' * (size // 2),
+                'many names': (NAME + ';') * (size // 17),
+                'many cookies': (NAME + '=x;') * (size // 19),
+                'many empty ones': (NAME + ' = ; ') * (size // 21),
+                'later, value of blanks': 'a=1;' + NAME + '=' + blanks + 'x;y=1'}.items():
+            with self.subTest(name):
+                took = seconds(cookie)
+                # A quadratic one was 20 times the plain one.
+                self.assertLess(took, 3 * plain + 0.001, '%.1f ms, plain %.1f ms' % (took * 1000, plain * 1000))
+
     # --- the other protections come first ---------------------------------
 
     def test_blocked_ip_and_rate_limits_first(self):

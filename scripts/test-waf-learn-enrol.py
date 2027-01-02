@@ -229,6 +229,34 @@ class Enrol(rules.Edge):
         self.refused('invalid', body=b'{"token": "x"}' + b' ' * 1010)
         self.enrol()
 
+    def test_unfinished_body_never_reaches_the_app(self):
+        """Large headers fill the buffer, so HAProxy goes on before the body is
+        in. The :8080 app has four threads: none may wait for a client."""
+        self.start()
+        self.create()
+        ctx = ssl.create_default_context(cafile=self.path('ca/ca.pem'))
+        ctx.check_hostname = False
+        calls, socks = [], []
+        real = hm.waf_learn_enrol
+        with mock.patch.object(hm, 'waf_learn_enrol', lambda *a: calls.append(a) or real(*a)):
+            for method, pad in [('POST', n) for n in range(14300, 15101, 100)] + [('GET', 14900), ('PUT', 14900)]:
+                plain = socket.create_connection(('127.0.0.1', self.https_port), 8, (ME, 0))
+                sock = ctx.wrap_socket(plain)
+                socks.append(sock)
+                self.addCleanup(sock.close)
+                sock.sendall(('%s %s HTTP/1.1\r\nHost: %s\r\nOrigin: https://%s\r\nX-Pad: %s\r\nContent-Length: 1024\r\n\r\n'
+                              % (method, PAGE, SITE, SITE, 'p' * pad)).encode() + b' ' * 1023)
+                with self.subTest(method=method, pad=pad):
+                    # An answer while the last byte is still missing.
+                    status = int(sock.recv(65536).split()[1])
+                    self.assertEqual(status, {'POST': 413, 'GET': 200, 'PUT': 405}[method])
+            self.assertEqual(calls, [])
+            # All of them are still open, and the page is there for others.
+            self.assertEqual(self.req(PAGE, host=SITE)[0], 200)
+        self.assertEqual(self.session()['state'], 'pending')
+        # Large headers with a body that fits are fine.
+        self.enrol(headers=[('X-Pad', 'p' * 13000)])
+
     def test_app_reads_no_body_without_a_small_length(self):
         """Its own limits, should a request ever get past HAProxy's."""
         self.create()
